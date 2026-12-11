@@ -27,6 +27,15 @@ def get_video_info(url: str = Query(..., description="Video URL from any platfor
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
+        "socket_timeout": 15,
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        },
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "tv_embedded"]
+            }
+        },
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
