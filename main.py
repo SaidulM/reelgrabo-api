@@ -175,6 +175,24 @@ async def fetch_youtube_free(vid: str) -> dict | None:
                 preview_url = vf["url"]
                 break
 
+    if not audio_formats and preview_url:
+        audio_formats.append({
+            "format_id": "mp3-192",
+            "label": "192kbps (MP3)",
+            "abr": 192,
+            "ext": "mp3",
+            "url": f"/api/audio-extract?url={quote(preview_url, safe='')}&bitrate=192k",
+            "is_api_path": True,
+        })
+        audio_formats.append({
+            "format_id": "mp3-128",
+            "label": "128kbps (MP3)",
+            "abr": 128,
+            "ext": "mp3",
+            "url": f"/api/audio-extract?url={quote(preview_url, safe='')}&bitrate=128k",
+            "is_api_path": True,
+        })
+
     return {
         "title": title,
         "thumbnail": thumbnail,
@@ -391,5 +409,47 @@ async def merge_download(
     return StreamingResponse(
         stream_merged(),
         media_type="video/mp4",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/audio-extract")
+async def audio_extract(
+    url: str = Query(...),
+    bitrate: str = Query("192k"),
+    filename: str = Query("audio.mp3"),
+):
+    safe_bitrate = bitrate if bitrate in ("128k", "192k", "320k") else "192k"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel", "error",
+        "-i", url,
+        "-vn",
+        "-acodec", "libmp3lame",
+        "-ab", safe_bitrate,
+        "-f", "mp3",
+        "pipe:1",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    async def stream_audio():
+        try:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+
+    return StreamingResponse(
+        stream_audio(),
+        media_type="audio/mpeg",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
