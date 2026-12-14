@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse
 from urllib.parse import quote, urlparse
 from collections import defaultdict
 import asyncio
+import hmac
 import ipaddress
 import os
 import re
@@ -26,7 +27,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
@@ -46,6 +47,7 @@ BROWSER_HEADERS = {
 }
 
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
+_active_nodes: dict[str, dict] = {}
 FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
 COOKIE_FILE_PATH = "/tmp/cookies.txt"
 
@@ -119,6 +121,36 @@ def validate_http_url(url: str) -> str:
 @app.get("/")
 def health_check():
     return {"status": "online", "service": "SnapFetch API"}
+
+
+@app.post("/api/register-node")
+def register_node(
+    request: Request,
+    role: str = Query(..., description="laptop or phone"),
+    url: str = Query(..., description="Public HTTPS tunnel URL"),
+    token: str = Query(..., description="Shared NODE_SECRET"),
+):
+    secret = os.getenv("NODE_SECRET", "")
+    if not secret or not hmac.compare_digest(token, secret):
+        raise HTTPException(status_code=403, detail="Unauthorized node token.")
+    if role not in ("laptop", "phone"):
+        raise HTTPException(status_code=400, detail="Role must be laptop or phone.")
+    clean_url = validate_http_url(url).rstrip("/")
+    if not clean_url.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Node URL must use HTTPS.")
+    _active_nodes[role] = {"url": clean_url, "ts": time.monotonic()}
+    return {"status": "registered", "role": role, "url": clean_url}
+
+
+@app.get("/api/nodes")
+def list_active_nodes():
+    now = time.monotonic()
+    nodes = []
+    for role in ("laptop", "phone"):
+        entry = _active_nodes.get(role)
+        if entry and (now - entry["ts"] < 120):
+            nodes.append(entry["url"])
+    return {"nodes": nodes}
 
 
 def extract_youtube_id(url: str) -> str | None:
