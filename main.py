@@ -766,6 +766,99 @@ async def fetch_rapidapi_fallback(url: str) -> dict | None:
         return None
 
 
+async def fetch_yt_rapidapi(vid: str) -> dict | None:
+    key = os.getenv("RAPIDAPI_KEY", "").strip()
+    if not key:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get(
+                "https://yt-api.p.rapidapi.com/dl",
+                params={"id": vid},
+                headers={
+                    "x-rapidapi-key": key,
+                    "x-rapidapi-host": "yt-api.p.rapidapi.com",
+                },
+            )
+            if r.status_code != 200:
+                return None
+            d = r.json()
+            if d.get("status") == "fail" or (not d.get("formats") and not d.get("adaptiveFormats")):
+                return None
+
+            video_formats = []
+            audio_formats = []
+            seen_v = set()
+            seen_a = set()
+            preview_raw = None
+
+            for f in d.get("formats") or []:
+                u = f.get("url")
+                if not u:
+                    continue
+                q = f.get("qualityLabel") or "360p"
+                h = int(re.sub(r"\D", "", str(q)) or 360)
+                mime = str(f.get("mimeType") or "")
+                ext = "webm" if "webm" in mime else "mp4"
+                label = f"{q} ({ext.upper()})"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({"format_id": str(f.get("itag") or q), "label": label, "height": h, "ext": ext, "url": u})
+                    if not preview_raw and ext == "mp4":
+                        preview_raw = u
+
+            best_audio = None
+            for f in d.get("adaptiveFormats") or []:
+                u = f.get("url")
+                mime = str(f.get("mimeType") or "")
+                if not u:
+                    continue
+                if mime.startswith("audio/"):
+                    abr = int((f.get("bitrate") or 128000) / 1000)
+                    ext = "m4a" if "mp4" in mime else "webm"
+                    label = f"{abr}kbps ({ext.upper()})"
+                    if label not in seen_a:
+                        seen_a.add(label)
+                        audio_formats.append({"format_id": str(f.get("itag") or abr), "label": label, "abr": abr, "ext": ext, "url": u})
+                    if not best_audio and ext == "m4a":
+                        best_audio = u
+
+            if best_audio:
+                for f in d.get("adaptiveFormats") or []:
+                    u = f.get("url")
+                    mime = str(f.get("mimeType") or "")
+                    q = f.get("qualityLabel") or ""
+                    if u and mime.startswith("video/mp4") and q:
+                        h = int(re.sub(r"\D", "", str(q)) or 0)
+                        if 480 <= h <= 2160:
+                            label = f"{h}p (MP4 HD)"
+                            if label not in seen_v:
+                                seen_v.add(label)
+                                merge_path = f"/api/merge-download?vurl={quote(u, safe='')}&aurl={quote(best_audio, safe='')}"
+                                video_formats.append({"format_id": str(f.get("itag") or h), "label": label, "height": h, "ext": "mp4", "url": merge_path, "is_api_path": True})
+
+            video_formats.sort(key=lambda x: x["height"], reverse=True)
+            audio_formats.sort(key=lambda x: x["abr"], reverse=True)
+            audio_source = best_audio or preview_raw
+            audio_formats = ensure_mp3_formats(audio_formats, audio_source)
+            stream_preview = f"/api/proxy-download?inline=1&url={quote(preview_raw, safe='')}" if preview_raw else None
+            thumbs = d.get("thumbnail") or []
+            thumb_url = thumbs[-1].get("url") if isinstance(thumbs, list) and thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+
+            return {
+                "title": d.get("title") or "YouTube Video",
+                "thumbnail": thumb_url,
+                "duration": int(d.get("lengthSeconds") or 0) or None,
+                "uploader": d.get("channelTitle"),
+                "platform": "YouTube",
+                "preview_url": stream_preview,
+                "video_formats": video_formats,
+                "audio_formats": audio_formats,
+            }
+    except Exception:
+        return None
+
+
 @app.get("/api/info")
 async def get_video_info(request: Request, url: str = Query(..., description="Video URL from any platform")):
     check_rate_limit(request, "info", limit=12, window_sec=60)
@@ -778,6 +871,9 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
         yt_res = await fetch_youtube_free(vid)
         if yt_res:
             return yt_res
+        yt_rapi = await fetch_yt_rapidapi(vid)
+        if yt_rapi:
+            return yt_rapi
 
     if is_tiktok_url(url):
         tt_res = await fetch_tiktok_free(url)
