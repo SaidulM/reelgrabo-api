@@ -1,22 +1,61 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from urllib.parse import quote, urlparse, parse_qs
+from collections import defaultdict
 import asyncio
 import re
 import subprocess
+import time
 import httpx
 import yt_dlp
 
 app = FastAPI(title="SnapFetch Universal Downloader API")
 
+ALLOWED_ORIGINS = [
+    "https://snapfetch-downloader.blogspot.com",
+    "https://snapfetch-downloader.blogspot.in",
+    "https://www.blogger.com",
+    "https://draft.blogger.com",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
+
+# Application-layer DDoS / bot flood protection & RAM guard
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
+
+
+def get_client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_rate_limit(request: Request, bucket: str, limit: int, window_sec: int = 60) -> None:
+    ip = get_client_ip(request)
+    key = f"{bucket}:{ip}"
+    now = time.monotonic()
+    recent = [t for t in _rate_buckets[key] if now - t < window_sec]
+    if len(recent) >= limit:
+        _rate_buckets[key] = recent
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute before trying again.")
+    recent.append(now)
+    _rate_buckets[key] = recent
+
+
+def validate_http_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Invalid URL. Please enter a valid http/https link.")
+    return url.strip()
 
 INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
@@ -338,7 +377,9 @@ def fetch_ytdlp_sync(url: str) -> dict:
 
 
 @app.get("/api/info")
-async def get_video_info(url: str = Query(..., description="Video URL from any platform")):
+async def get_video_info(request: Request, url: str = Query(..., description="Video URL from any platform")):
+    check_rate_limit(request, "info", limit=12, window_sec=60)
+    url = validate_http_url(url)
     vid = extract_youtube_id(url)
     if vid:
         yt_res = await fetch_youtube_free(vid)
@@ -357,7 +398,9 @@ async def get_video_info(url: str = Query(..., description="Video URL from any p
 
 
 @app.get("/api/proxy-download")
-async def proxy_download(url: str = Query(...), filename: str = Query("download.mp4")):
+async def proxy_download(request: Request, url: str = Query(...), filename: str = Query("download.mp4")):
+    check_rate_limit(request, "dl", limit=20, window_sec=60)
+    url = validate_http_url(url)
     async def stream_file():
         async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, headers=BROWSER_HEADERS) as client:
             async with client.stream("GET", url) as resp:
@@ -373,10 +416,14 @@ async def proxy_download(url: str = Query(...), filename: str = Query("download.
 
 @app.get("/api/merge-download")
 async def merge_download(
+    request: Request,
     vurl: str = Query(...),
     aurl: str = Query(...),
     filename: str = Query("video_hd.mp4"),
 ):
+    check_rate_limit(request, "dl", limit=20, window_sec=60)
+    vurl = validate_http_url(vurl)
+    aurl = validate_http_url(aurl)
     cmd = [
         "ffmpeg",
         "-y",
@@ -389,6 +436,7 @@ async def merge_download(
         "-f", "mp4",
         "pipe:1",
     ]
+    await FFMPEG_SEMAPHORE.acquire()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=subprocess.PIPE,
@@ -405,6 +453,7 @@ async def merge_download(
         finally:
             if proc.returncode is None:
                 proc.kill()
+            FFMPEG_SEMAPHORE.release()
 
     return StreamingResponse(
         stream_merged(),
@@ -415,10 +464,13 @@ async def merge_download(
 
 @app.get("/api/audio-extract")
 async def audio_extract(
+    request: Request,
     url: str = Query(...),
     bitrate: str = Query("192k"),
     filename: str = Query("audio.mp3"),
 ):
+    check_rate_limit(request, "dl", limit=20, window_sec=60)
+    url = validate_http_url(url)
     safe_bitrate = bitrate if bitrate in ("128k", "192k", "320k") else "192k"
     cmd = [
         "ffmpeg",
@@ -431,6 +483,7 @@ async def audio_extract(
         "-f", "mp3",
         "pipe:1",
     ]
+    await FFMPEG_SEMAPHORE.acquire()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=subprocess.PIPE,
@@ -447,6 +500,7 @@ async def audio_extract(
         finally:
             if proc.returncode is None:
                 proc.kill()
+            FFMPEG_SEMAPHORE.release()
 
     return StreamingResponse(
         stream_audio(),
