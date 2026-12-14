@@ -811,11 +811,10 @@ async def fetch_yt_rapidapi(vid: str) -> dict | None:
                 label = f"{q} ({ext.upper()})"
                 if label not in seen_v:
                     seen_v.add(label)
-                    video_formats.append({"format_id": str(f.get("itag") or q), "label": label, "height": h, "ext": ext, "url": u})
+                    video_formats.append({"format_id": str(f.get("itag") or q), "label": label, "height": h, "ext": ext, "url": u, "direct": True})
                     if not preview_raw and ext == "mp4":
                         preview_raw = u
 
-            best_audio = None
             for f in d.get("adaptiveFormats") or []:
                 u = f.get("url")
                 mime = str(f.get("mimeType") or "")
@@ -824,32 +823,13 @@ async def fetch_yt_rapidapi(vid: str) -> dict | None:
                 if mime.startswith("audio/"):
                     abr = int((f.get("bitrate") or 128000) / 1000)
                     ext = "m4a" if "mp4" in mime else "webm"
-                    label = f"{abr}kbps ({ext.upper()})"
+                    label = f"{abr}kbps ({ext.upper()} Audio)"
                     if label not in seen_a:
                         seen_a.add(label)
-                        audio_formats.append({"format_id": str(f.get("itag") or abr), "label": label, "abr": abr, "ext": ext, "url": u})
-                    if not best_audio and ext == "m4a":
-                        best_audio = u
-
-            if best_audio:
-                for f in d.get("adaptiveFormats") or []:
-                    u = f.get("url")
-                    mime = str(f.get("mimeType") or "")
-                    q = f.get("qualityLabel") or ""
-                    if u and mime.startswith("video/mp4") and q:
-                        h = int(re.sub(r"\D", "", str(q)) or 0)
-                        if 480 <= h <= 2160:
-                            label = f"{h}p (MP4 HD)"
-                            if label not in seen_v:
-                                seen_v.add(label)
-                                merge_path = f"/api/merge-download?vurl={quote(u, safe='')}&aurl={quote(best_audio, safe='')}"
-                                video_formats.append({"format_id": str(f.get("itag") or h), "label": label, "height": h, "ext": "mp4", "url": merge_path, "is_api_path": True})
+                        audio_formats.append({"format_id": str(f.get("itag") or abr), "label": label, "abr": abr, "ext": ext, "url": u, "direct": True})
 
             video_formats.sort(key=lambda x: x["height"], reverse=True)
             audio_formats.sort(key=lambda x: x["abr"], reverse=True)
-            audio_source = best_audio or preview_raw
-            audio_formats = ensure_mp3_formats(audio_formats, audio_source)
-            stream_preview = f"/api/proxy-download?inline=1&url={quote(preview_raw, safe='')}" if preview_raw else None
             thumbs = d.get("thumbnail") or []
             thumb_url = thumbs[-1].get("url") if isinstance(thumbs, list) and thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
 
@@ -859,7 +839,7 @@ async def fetch_yt_rapidapi(vid: str) -> dict | None:
                 "duration": int(d.get("lengthSeconds") or 0) or None,
                 "uploader": d.get("channelTitle"),
                 "platform": "YouTube",
-                "preview_url": stream_preview,
+                "preview_url": preview_raw,
                 "video_formats": video_formats,
                 "audio_formats": audio_formats,
             }
