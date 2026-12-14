@@ -5,6 +5,7 @@ from urllib.parse import quote, urlparse
 from collections import defaultdict
 import asyncio
 import ipaddress
+import os
 import re
 import socket
 import time
@@ -46,6 +47,14 @@ BROWSER_HEADERS = {
 
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
 FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
+COOKIE_FILE_PATH = "/tmp/cookies.txt"
+
+if os.getenv("SITE_COOKIES"):
+    try:
+        with open(COOKIE_FILE_PATH, "w", encoding="utf-8") as cf:
+            cf.write(os.environ["SITE_COOKIES"])
+    except Exception:
+        pass
 
 
 def get_client_ip(request: Request) -> str:
@@ -378,6 +387,8 @@ def fetch_ytdlp_sync(url: str) -> dict:
         "socket_timeout": 12,
         "http_headers": BROWSER_HEADERS,
     }
+    if os.path.exists(COOKIE_FILE_PATH):
+        ydl_opts["cookiefile"] = COOKIE_FILE_PATH
     try:
         from yt_dlp.networking.impersonate import ImpersonateTarget
         ydl_opts["impersonate"] = ImpersonateTarget("chrome")
