@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from urllib.parse import quote, urlparse
 from collections import defaultdict
 import asyncio
@@ -27,7 +27,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
 )
@@ -50,8 +50,48 @@ BROWSER_HEADERS = {
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
 _active_nodes: dict[str, dict] = {}
 _info_cache: dict[str, tuple[float, dict]] = {}
+_user_quotas: dict[str, list[float]] = defaultdict(list)
+_quota_config = {"limit": 5, "window_hours": 72}
+_runtime_vips: set[str] = {
+    v.strip().lower() for v in os.getenv("VIP_USERS", "").split(",") if v.strip()
+}
+_stats = defaultdict(int)
 FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
 COOKIE_FILE_PATH = "/tmp/cookies.txt"
+
+
+def is_vip_user(vip: str) -> bool:
+    clean = (vip or "").strip().lower()
+    return bool(clean and clean in _runtime_vips)
+
+
+def check_and_consume_quota(ip: str, is_metered: bool, vip: str) -> dict:
+    if not is_metered:
+        return {"unlimited": True, "quota_remaining": None, "quota_limit": None}
+    if is_vip_user(vip):
+        return {"unlimited": True, "quota_remaining": None, "quota_limit": None, "vip_active": True}
+
+    limit = max(1, int(_quota_config["limit"]))
+    win_sec = max(1, int(_quota_config["window_hours"])) * 3600
+    now = time.monotonic()
+    recent = [t for t in _user_quotas[ip] if now - t < win_sec]
+    if len(recent) >= limit:
+        _user_quotas[ip] = recent
+        oldest = recent[0]
+        hrs_left = max(1, int((win_sec - (now - oldest)) // 3600) + 1)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Free limit reached ({limit} YouTube/Instagram links per {_quota_config['window_hours'] // 24} days). Renews in ~{hrs_left}h, or enter VIP Access below.",
+        )
+    recent.append(now)
+    _user_quotas[ip] = recent
+    return {"unlimited": False, "quota_remaining": limit - len(recent), "quota_limit": limit}
+
+
+def verify_admin_token(token: str) -> None:
+    secret = os.getenv("NODE_SECRET", "")
+    if not secret or not hmac.compare_digest(token or "", secret):
+        raise HTTPException(status_code=403, detail="Invalid Admin Key.")
 
 
 def get_rapidapi_keys() -> list[str]:
@@ -983,21 +1023,48 @@ async def fetch_yt_rapidapi(vid: str) -> dict | None:
 
 
 @app.get("/api/info")
-async def get_video_info(request: Request, url: str = Query(..., description="Video URL from any platform")):
+async def get_video_info(
+    request: Request,
+    url: str = Query(..., description="Video URL from any platform"),
+    vip: str = Query("", description="Optional VIP email or access code"),
+):
     check_rate_limit(request, "info", limit=12, window_sec=60)
     url = validate_http_url(url)
+    host = (urlparse(url).hostname or "").lower()
+    vid = extract_youtube_id(url)
+    is_metered = bool(vid or "instagram.com" in host)
+    client_ip = get_client_ip(request)
+    vip_key = vip or request.headers.get("x-vip-key", "")
+
+    _stats["total_requests"] += 1
     now_m = time.monotonic()
     cached = _info_cache.get(url)
     if cached and (now_m - cached[0] < 1800):
-        return cached[1]
+        _stats["cache_hits"] += 1
+        q_info = check_and_consume_quota(client_ip, is_metered, vip_key)
+        return {**cached[1], **q_info}
     if len(_info_cache) > 500:
         _info_cache.clear()
 
     def _cache_ret(res: dict) -> dict:
+        plat = str(res.get("platform") or "Other").lower()
+        _stats[f"plat_{plat}"] += 1
         _info_cache[url] = (time.monotonic(), res)
-        return res
+        q_info = check_and_consume_quota(client_ip, is_metered, vip_key)
+        return {**res, **q_info}
 
-    vid = extract_youtube_id(url)
+    # Check quota BEFORE calling paid-tier RapidAPI so blocked users don't spend API tokens
+    if is_metered and not is_vip_user(vip_key):
+        limit = max(1, int(_quota_config["limit"]))
+        win_sec = max(1, int(_quota_config["window_hours"])) * 3600
+        recent = [t for t in _user_quotas[client_ip] if now_m - t < win_sec]
+        if len(recent) >= limit:
+            hrs_left = max(1, int((win_sec - (now_m - recent[0])) // 3600) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail=f"Free limit reached ({limit} YouTube/Instagram links per {_quota_config['window_hours'] // 24} days). Renews in ~{hrs_left}h, or enter VIP Access below.",
+            )
+
     if vid:
         if get_rapidapi_keys():
             yt_rapi = await fetch_yt_rapidapi(vid)
@@ -1013,7 +1080,7 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
         if yt_res:
             return _cache_ret(yt_res)
 
-    if "instagram.com" in (urlparse(url).hostname or "").lower() and get_rapidapi_keys():
+    if "instagram.com" in host and get_rapidapi_keys():
         ig_rapi = await fetch_ig_rapidapi(url)
         if ig_rapi:
             return _cache_ret(ig_rapi)
@@ -1029,13 +1096,191 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
     try:
         return _cache_ret(await asyncio.to_thread(fetch_ytdlp_sync, url))
     except Exception as e:
-        ig_rapi = await fetch_ig_rapidapi(url)
-        if ig_rapi:
-            return _cache_ret(ig_rapi)
-        r_res = await fetch_rapidapi_fallback(url)
-        if r_res:
-            return _cache_ret(r_res)
+        if "instagram.com" not in host:
+            ig_rapi = await fetch_ig_rapidapi(url)
+            if ig_rapi:
+                return _cache_ret(ig_rapi)
+            r_res = await fetch_rapidapi_fallback(url)
+            if r_res:
+                return _cache_ret(r_res)
         raise HTTPException(status_code=400, detail=f"Could not fetch video: {str(e)}")
+
+
+@app.get("/api/admin/state")
+def admin_state(token: str = Query(...)):
+    verify_admin_token(token)
+    now = time.monotonic()
+    win_sec = max(1, int(_quota_config["window_hours"])) * 3600
+    active_users = sum(1 for ts in _user_quotas.values() if any(now - t < win_sec for t in ts))
+    return {
+        "stats": dict(_stats),
+        "quota_config": _quota_config,
+        "vips": sorted(_runtime_vips),
+        "vip_env_backup": ",".join(sorted(_runtime_vips)),
+        "active_users_in_window": active_users,
+        "cache_size": len(_info_cache),
+    }
+
+
+@app.post("/api/admin/vip")
+def admin_vip(token: str = Query(...), email: str = Query(...), action: str = Query("add")):
+    verify_admin_token(token)
+    clean = email.strip().lower()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Email or code cannot be empty.")
+    if action == "remove":
+        _runtime_vips.discard(clean)
+    else:
+        _runtime_vips.add(clean)
+    return {"vips": sorted(_runtime_vips), "vip_env_backup": ",".join(sorted(_runtime_vips))}
+
+
+@app.post("/api/admin/settings")
+def admin_settings(token: str = Query(...), limit: int = Query(5), days: int = Query(3)):
+    verify_admin_token(token)
+    _quota_config["limit"] = max(1, min(100, limit))
+    _quota_config["window_hours"] = max(1, min(30, days)) * 24
+    return _quota_config
+
+
+@app.post("/api/admin/reset")
+def admin_reset(token: str = Query(...), target: str = Query("quotas")):
+    verify_admin_token(token)
+    if target == "cache":
+        _info_cache.clear()
+    else:
+        _user_quotas.clear()
+    return {"status": "cleared", "target": target}
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_panel():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SnapFetch Control Panel</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#070b14;color:#f8fafc;margin:0;padding:24px;}
+  .wrap{max-width:860px;margin:0 auto;}
+  .card{background:#111827;border:1px solid #273452;border-radius:16px;padding:22px;margin-bottom:20px;}
+  h1,h2{margin:0 0 12px;}
+  input,button{padding:10px 14px;border-radius:10px;border:1px solid #334155;background:#1e293b;color:#fff;font-size:14px;}
+  button{background:#6366f1;border:none;font-weight:600;cursor:pointer;}
+  button.danger{background:#ef4444;}
+  button.green{background:#10b981;}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:12px;}
+  .stat{background:#1e293b;padding:14px;border-radius:12px;text-align:center;}
+  .stat b{display:block;font-size:22px;color:#818cf8;}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px;}
+  .vip-item{display:flex;justify-content:space-between;align-items:center;background:#1e293b;padding:8px 12px;border-radius:8px;margin-top:6px;}
+  code{background:#0b0f19;padding:6px 10px;border-radius:8px;display:block;margin-top:8px;word-break:break-all;color:#34d399;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SnapFetch Control Panel</h1>
+  <div class="card" id="loginCard">
+    <h2>Admin Login</h2>
+    <div class="row">
+      <input id="admKey" type="password" placeholder="Enter Admin / Node Secret Key" style="flex:1;min-width:220px;">
+      <button onclick="loadPanel()">Unlock Panel</button>
+    </div>
+    <p id="loginErr" style="color:#fca5a5;"></p>
+  </div>
+
+  <div id="dash" style="display:none;">
+    <div class="card">
+      <h2>Live Traffic &amp; Stats</h2>
+      <div class="grid" id="statsGrid"></div>
+      <div class="row" style="margin-top:14px;">
+        <button onclick="loadPanel()">Refresh</button>
+        <button class="danger" onclick="resetTarget('quotas')">Reset All 3-Day User Quotas</button>
+        <button class="danger" onclick="resetTarget('cache')">Clear Video Cache</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Free User Quota Limit (YouTube &amp; Instagram)</h2>
+      <div class="row">
+        <label>Max Videos: <input id="qLimit" type="number" min="1" max="100" style="width:80px;"></label>
+        <label>Renew Every (Days): <input id="qDays" type="number" min="1" max="30" style="width:80px;"></label>
+        <button class="green" onclick="saveSettings()">Save Quota</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>VIP Unlimited Access Users (No Limit)</h2>
+      <div class="row">
+        <input id="vipInput" type="text" placeholder="Enter Gmail or VIP Access Code (e.g. user@gmail.com)" style="flex:1;min-width:240px;">
+        <button class="green" onclick="modVip('add')">Add Unlimited VIP</button>
+      </div>
+      <div id="vipList" style="margin-top:12px;"></div>
+      <p style="font-size:12px;color:#94a3b8;margin-top:12px;">To keep VIPs permanently across server restarts, copy this into Render Env Variable <b>VIP_USERS</b>:</p>
+      <code id="vipBackup"></code>
+    </div>
+  </div>
+</div>
+<script>
+let KEY = "";
+async function loadPanel() {
+  KEY = document.getElementById("admKey").value.trim() || KEY;
+  const r = await fetch("/api/admin/state?token=" + encodeURIComponent(KEY));
+  if (!r.ok) { document.getElementById("loginErr").textContent = "Invalid key."; return; }
+  const d = await r.json();
+  document.getElementById("loginCard").style.display = "none";
+  document.getElementById("dash").style.display = "block";
+  const s = d.stats || {};
+  document.getElementById("statsGrid").innerHTML = `
+    <div class="stat"><b>${s.total_requests||0}</b>Total Requests</div>
+    <div class="stat"><b>${s.cache_hits||0}</b>Cache Hits (Saved)</div>
+    <div class="stat"><b>${s.plat_youtube||0}</b>YouTube</div>
+    <div class="stat"><b>${s.plat_instagram||0}</b>Instagram</div>
+    <div class="stat"><b>${s.plat_facebook||0}</b>Facebook</div>
+    <div class="stat"><b>${s.plat_tiktok||0}</b>TikTok</div>
+    <div class="stat"><b>${d.active_users_in_window||0}</b>Active Users (3d)</div>
+    <div class="stat"><b>${d.cache_size||0}</b>Cached Videos</div>
+  `;
+  document.getElementById("qLimit").value = d.quota_config.limit;
+  document.getElementById("qDays").value = Math.round(d.quota_config.window_hours / 24);
+  renderVips(d.vips, d.vip_env_backup);
+}
+function renderVips(vips, backup) {
+  const el = document.getElementById("vipList");
+  el.innerHTML = vips.length ? "" : "<p style='color:#94a3b8;'>No VIP users added yet.</p>";
+  vips.forEach(v => {
+    const row = document.createElement("div");
+    row.className = "vip-item";
+    row.innerHTML = `<span>${v}</span>`;
+    const btn = document.createElement("button");
+    btn.className = "danger";
+    btn.textContent = "Remove";
+    btn.onclick = () => modVip("remove", v);
+    row.appendChild(btn);
+    el.appendChild(row);
+  });
+  document.getElementById("vipBackup").textContent = backup || "(none)";
+}
+async function modVip(action, val) {
+  const email = val || document.getElementById("vipInput").value.trim();
+  if (!email) return;
+  const r = await fetch(`/api/admin/vip?token=${encodeURIComponent(KEY)}&email=${encodeURIComponent(email)}&action=${action}`, {method:"POST"});
+  const d = await r.json();
+  if (!val) document.getElementById("vipInput").value = "";
+  renderVips(d.vips, d.vip_env_backup);
+}
+async function saveSettings() {
+  const limit = document.getElementById("qLimit").value;
+  const days = document.getElementById("qDays").value;
+  await fetch(`/api/admin/settings?token=${encodeURIComponent(KEY)}&limit=${limit}&days=${days}`, {method:"POST"});
+  alert("Quota settings updated!");
+}
+async function resetTarget(target) {
+  await fetch(`/api/admin/reset?token=${encodeURIComponent(KEY)}&target=${target}`, {method:"POST"});
+  loadPanel();
+}
+</script>
+</body></html>"""
 
 
 @app.get("/api/proxy-download")
