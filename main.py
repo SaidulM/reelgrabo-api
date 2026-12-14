@@ -737,6 +737,8 @@ async def fetch_rapidapi_fallback(url: str) -> dict | None:
                 return None
             video_formats = []
             audio_formats = []
+            seen_v = set()
+            seen_a = set()
             for m in medias:
                 mu = m.get("url")
                 if not mu:
@@ -744,10 +746,16 @@ async def fetch_rapidapi_fallback(url: str) -> dict | None:
                 ext = (m.get("extension") or "mp4").lower()
                 q = str(m.get("quality") or ext.upper())
                 if m.get("type") == "audio" or ext in ("mp3", "m4a", "opus"):
-                    audio_formats.append({"format_id": q, "label": f"{q} ({ext.upper()})", "abr": 192, "ext": ext, "url": mu})
+                    lbl = f"{q} ({ext.upper()})"
+                    if lbl not in seen_a:
+                        seen_a.add(lbl)
+                        audio_formats.append({"format_id": q, "label": lbl, "abr": 192, "ext": ext, "url": mu})
                 else:
                     h = int(re.sub(r"\D", "", q) or 720)
-                    video_formats.append({"format_id": q, "label": f"{q} ({ext.upper()})", "height": h, "ext": ext, "url": mu})
+                    lbl = f"{q} ({ext.upper()})"
+                    if lbl not in seen_v:
+                        seen_v.add(lbl)
+                        video_formats.append({"format_id": q, "label": lbl, "height": h, "ext": ext, "url": mu})
             preview = video_formats[0]["url"] if video_formats else None
             stream_preview = f"/api/proxy-download?inline=1&url={quote(preview, safe='')}" if preview else None
             audio_source = audio_formats[0]["url"] if audio_formats else preview
@@ -865,15 +873,25 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
     url = validate_http_url(url)
     vid = extract_youtube_id(url)
     if vid:
+        # When RAPIDAPI_KEY is configured (Render), use fast YT-API first (~2s instead of 30s)
+        if os.getenv("RAPIDAPI_KEY", "").strip():
+            yt_rapi = await fetch_yt_rapidapi(vid)
+            if yt_rapi:
+                return yt_rapi
+            r_res = await fetch_rapidapi_fallback(url)
+            if r_res:
+                return r_res
         pt_res = await asyncio.to_thread(fetch_youtube_pytubefix_sync, f"https://www.youtube.com/watch?v={vid}")
         if pt_res:
             return pt_res
         yt_res = await fetch_youtube_free(vid)
         if yt_res:
             return yt_res
-        yt_rapi = await fetch_yt_rapidapi(vid)
-        if yt_rapi:
-            return yt_rapi
+
+    if "instagram.com" in (urlparse(url).hostname or "").lower() and os.getenv("RAPIDAPI_KEY", "").strip():
+        ig_rapi = await fetch_rapidapi_fallback(url)
+        if ig_rapi:
+            return ig_rapi
 
     if is_tiktok_url(url):
         tt_res = await fetch_tiktok_free(url)
