@@ -694,42 +694,7 @@ def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
             if not video_formats and not audio_formats:
                 continue
 
-            if not video_formats:
-        for f in formats:
-            vcodec = f.get("vcodec") or "unknown"
-            acodec = f.get("acodec") or "unknown"
-            proto = f.get("protocol") or ""
-            direct_url = f.get("url")
-            if not direct_url:
-                continue
-            if proto.startswith("m3u8") and vcodec != "none":
-                height = f.get("height") or 0
-                label = f"{height}p (MP4)" if height else "Stream (MP4)"
-                if label not in seen_v:
-                    seen_v.add(label)
-                    video_formats.append({
-                        "format_id": f.get("format_id"),
-                        "label": label,
-                        "height": height or 720,
-                        "ext": "mp4",
-                        "url": f"/api/hls-download?url={quote(direct_url, safe='')}",
-                        "is_api_path": True,
-                    })
-            elif vcodec != "none" and acodec == "none" and not proto.startswith("m3u8"):
-                height = f.get("height") or 0
-                ext = f.get("ext") or "mp4"
-                label = f"{height}p ({ext.upper()})" if height else f"Video ({ext.upper()})"
-                if label not in seen_v:
-                    seen_v.add(label)
-                    video_formats.append({
-                        "format_id": f.get("format_id"),
-                        "label": label,
-                        "height": height or 720,
-                        "ext": ext,
-                        "url": direct_url,
-                    })
-
-    video_formats.sort(key=lambda x: x["height"], reverse=True)
+            video_formats.sort(key=lambda x: x["height"], reverse=True)
             audio_formats.sort(key=lambda x: x["abr"], reverse=True)
             audio_source = best_audio_url or (video_formats[0]["url"] if video_formats and not video_formats[0].get("is_api_path") else None)
             audio_formats = ensure_mp3_formats(audio_formats, audio_source)
