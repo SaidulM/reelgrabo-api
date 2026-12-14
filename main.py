@@ -432,7 +432,7 @@ def fetch_ytdlp_sync(url: str) -> dict:
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "socket_timeout": 12,
+        "socket_timeout": 8,
         "http_headers": BROWSER_HEADERS,
     }
     if os.path.exists(COOKIE_FILE_PATH):
@@ -547,7 +547,7 @@ def fetch_ytdlp_sync(url: str) -> dict:
 def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
     warp = get_warp_proxy()
     proxies = {"http": warp, "https": warp} if warp else None
-    for client_name in ("ANDROID_VR", "IOS"):
+    for client_name in ("ANDROID_VR",):
         try:
             yt = YouTube(url, client=client_name, proxies=proxies) if proxies else YouTube(url, client=client_name)
             streams = yt.streams
@@ -644,6 +644,58 @@ def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
     return None
 
 
+async def fetch_rapidapi_fallback(url: str) -> dict | None:
+    key = os.getenv("RAPIDAPI_KEY", "").strip()
+    if not key:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.post(
+                "https://social-download-all-in-one.p.rapidapi.com/v1/social/autolink",
+                json={"url": url},
+                headers={
+                    "x-rapidapi-key": key,
+                    "x-rapidapi-host": "social-download-all-in-one.p.rapidapi.com",
+                    "Content-Type": "application/json",
+                },
+            )
+            if r.status_code != 200:
+                return None
+            d = r.json()
+            medias = d.get("medias") or []
+            if not medias:
+                return None
+            video_formats = []
+            audio_formats = []
+            for m in medias:
+                mu = m.get("url")
+                if not mu:
+                    continue
+                ext = (m.get("extension") or "mp4").lower()
+                q = str(m.get("quality") or ext.upper())
+                if m.get("type") == "audio" or ext in ("mp3", "m4a", "opus"):
+                    audio_formats.append({"format_id": q, "label": f"{q} ({ext.upper()})", "abr": 192, "ext": ext, "url": mu})
+                else:
+                    h = int(re.sub(r"\D", "", q) or 720)
+                    video_formats.append({"format_id": q, "label": f"{q} ({ext.upper()})", "height": h, "ext": ext, "url": mu})
+            preview = video_formats[0]["url"] if video_formats else None
+            stream_preview = f"/api/proxy-download?inline=1&url={quote(preview, safe='')}" if preview else None
+            audio_source = audio_formats[0]["url"] if audio_formats else preview
+            audio_formats = ensure_mp3_formats(audio_formats, audio_source)
+            return {
+                "title": d.get("title") or "Video",
+                "thumbnail": d.get("thumbnail"),
+                "duration": d.get("duration"),
+                "uploader": d.get("author"),
+                "platform": d.get("source") or "Web",
+                "preview_url": stream_preview,
+                "video_formats": video_formats,
+                "audio_formats": audio_formats,
+            }
+    except Exception:
+        return None
+
+
 @app.get("/api/info")
 async def get_video_info(request: Request, url: str = Query(..., description="Video URL from any platform")):
     check_rate_limit(request, "info", limit=12, window_sec=60)
@@ -665,6 +717,9 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
     try:
         return await asyncio.to_thread(fetch_ytdlp_sync, url)
     except Exception as e:
+        r_res = await fetch_rapidapi_fallback(url)
+        if r_res:
+            return r_res
         raise HTTPException(status_code=400, detail=f"Could not fetch video: {str(e)}")
 
 
