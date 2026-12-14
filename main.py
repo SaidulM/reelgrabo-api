@@ -139,7 +139,7 @@ async def fetch_youtube_free(vid: str) -> dict | None:
     uploader = None
     preview_url = None
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=8.0, headers=BROWSER_HEADERS) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=5.0, headers=BROWSER_HEADERS) as client:
         async def get_piped():
             for base in PIPED_INSTANCES:
                 try:
@@ -488,7 +488,7 @@ def fetch_ytdlp_sync(url: str) -> dict:
 
 
 def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
-    for client_name in ("ANDROID_VR", "IOS", "ANDROID"):
+    for client_name in ("ANDROID_VR",):
         try:
             yt = YouTube(url, client=client_name)
             streams = yt.streams
