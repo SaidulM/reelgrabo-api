@@ -369,6 +369,41 @@ async def fetch_youtube_free(vid: str) -> dict | None:
     if not video_formats and not audio_formats:
         return None
 
+    if not video_formats:
+        for f in formats:
+            vcodec = f.get("vcodec") or "unknown"
+            acodec = f.get("acodec") or "unknown"
+            proto = f.get("protocol") or ""
+            direct_url = f.get("url")
+            if not direct_url:
+                continue
+            if proto.startswith("m3u8") and vcodec != "none":
+                height = f.get("height") or 0
+                label = f"{height}p (MP4)" if height else "Stream (MP4)"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": f.get("format_id"),
+                        "label": label,
+                        "height": height or 720,
+                        "ext": "mp4",
+                        "url": f"/api/hls-download?url={quote(direct_url, safe='')}",
+                        "is_api_path": True,
+                    })
+            elif vcodec != "none" and acodec == "none" and not proto.startswith("m3u8"):
+                height = f.get("height") or 0
+                ext = f.get("ext") or "mp4"
+                label = f"{height}p ({ext.upper()})" if height else f"Video ({ext.upper()})"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": f.get("format_id"),
+                        "label": label,
+                        "height": height or 720,
+                        "ext": ext,
+                        "url": direct_url,
+                    })
+
     video_formats.sort(key=lambda x: x["height"], reverse=True)
     audio_formats.sort(key=lambda x: x["abr"], reverse=True)
     if not preview_url and video_formats:
@@ -519,6 +554,41 @@ def fetch_ytdlp_sync(url: str) -> dict:
                             "is_api_path": True,
                         })
 
+    if not video_formats:
+        for f in formats:
+            vcodec = f.get("vcodec") or "unknown"
+            acodec = f.get("acodec") or "unknown"
+            proto = f.get("protocol") or ""
+            direct_url = f.get("url")
+            if not direct_url:
+                continue
+            if proto.startswith("m3u8") and vcodec != "none":
+                height = f.get("height") or 0
+                label = f"{height}p (MP4)" if height else "Stream (MP4)"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": f.get("format_id"),
+                        "label": label,
+                        "height": height or 720,
+                        "ext": "mp4",
+                        "url": f"/api/hls-download?url={quote(direct_url, safe='')}",
+                        "is_api_path": True,
+                    })
+            elif vcodec != "none" and acodec == "none" and not proto.startswith("m3u8"):
+                height = f.get("height") or 0
+                ext = f.get("ext") or "mp4"
+                label = f"{height}p ({ext.upper()})" if height else f"Video ({ext.upper()})"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": f.get("format_id"),
+                        "label": label,
+                        "height": height or 720,
+                        "ext": ext,
+                        "url": direct_url,
+                    })
+
     video_formats.sort(key=lambda x: x["height"], reverse=True)
     audio_formats.sort(key=lambda x: x["abr"], reverse=True)
 
@@ -624,7 +694,42 @@ def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
             if not video_formats and not audio_formats:
                 continue
 
-            video_formats.sort(key=lambda x: x["height"], reverse=True)
+            if not video_formats:
+        for f in formats:
+            vcodec = f.get("vcodec") or "unknown"
+            acodec = f.get("acodec") or "unknown"
+            proto = f.get("protocol") or ""
+            direct_url = f.get("url")
+            if not direct_url:
+                continue
+            if proto.startswith("m3u8") and vcodec != "none":
+                height = f.get("height") or 0
+                label = f"{height}p (MP4)" if height else "Stream (MP4)"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": f.get("format_id"),
+                        "label": label,
+                        "height": height or 720,
+                        "ext": "mp4",
+                        "url": f"/api/hls-download?url={quote(direct_url, safe='')}",
+                        "is_api_path": True,
+                    })
+            elif vcodec != "none" and acodec == "none" and not proto.startswith("m3u8"):
+                height = f.get("height") or 0
+                ext = f.get("ext") or "mp4"
+                label = f"{height}p ({ext.upper()})" if height else f"Video ({ext.upper()})"
+                if label not in seen_v:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": f.get("format_id"),
+                        "label": label,
+                        "height": height or 720,
+                        "ext": ext,
+                        "url": direct_url,
+                    })
+
+    video_formats.sort(key=lambda x: x["height"], reverse=True)
             audio_formats.sort(key=lambda x: x["abr"], reverse=True)
             audio_source = best_audio_url or (video_formats[0]["url"] if video_formats and not video_formats[0].get("is_api_path") else None)
             audio_formats = ensure_mp3_formats(audio_formats, audio_source)
@@ -880,5 +985,52 @@ async def audio_extract(
     return StreamingResponse(
         stream_audio(),
         media_type="audio/mpeg",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
+@app.get("/api/hls-download")
+async def hls_download(
+    request: Request,
+    url: str = Query(...),
+    filename: str = Query("stream.mp4"),
+):
+    check_rate_limit(request, "dl", limit=20, window_sec=60)
+    url = validate_http_url(url)
+    safe_name = sanitize_filename(filename, "stream.mp4")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel", "error",
+        "-i", url,
+        "-c", "copy",
+        "-bsf:a", "aac_adtstoasc",
+        "-movflags", "frag_keyframe+empty_moov",
+        "-f", "mp4",
+        "pipe:1",
+    ]
+    await FFMPEG_SEMAPHORE.acquire()
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    async def stream_hls():
+        try:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            FFMPEG_SEMAPHORE.release()
+
+    return StreamingResponse(
+        stream_hls(),
+        media_type="video/mp4",
         headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
