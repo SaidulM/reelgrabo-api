@@ -14,9 +14,11 @@ import httpx
 import yt_dlp
 from pytubefix import YouTube
 
-app = FastAPI(title="SnapFetch Universal Downloader API")
+app = FastAPI(title="ReelGrabo Universal Downloader API")
 
 ALLOWED_ORIGINS = [
+    "https://reelgrabo.blogspot.com",
+    "https://reelgrabo.blogspot.in",
     "https://snapfetch-downloader.blogspot.com",
     "https://snapfetch-downloader.blogspot.in",
     "https://www.blogger.com",
@@ -192,7 +194,7 @@ def validate_http_url(url: str) -> str:
 
 @app.get("/")
 def health_check():
-    return {"status": "online", "service": "SnapFetch API"}
+    return {"status": "online", "service": "ReelGrabo API"}
 
 
 @app.post("/api/register-node")
@@ -1062,7 +1064,7 @@ async def get_video_info(
             hrs_left = max(1, int((win_sec - (now_m - recent[0])) // 3600) + 1)
             raise HTTPException(
                 status_code=429,
-                detail=f"Free limit reached ({limit} YouTube/Instagram links per {_quota_config['window_hours'] // 24} days). Renews in ~{hrs_left}h, or enter VIP Access below.",
+                detail=f"You can download up to {limit} YouTube & Instagram videos every {_quota_config['window_hours'] // 24} days per device. Free limit reached — renews in ~{hrs_left}h, or unlock unlimited access on our VIP Access page.",
             )
 
     if vid:
@@ -1159,7 +1161,7 @@ def admin_panel():
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SnapFetch Control Panel</title>
+<title>ReelGrabo Control Panel</title>
 <style>
   body{font-family:system-ui,sans-serif;background:#070b14;color:#f8fafc;margin:0;padding:24px;}
   .wrap{max-width:860px;margin:0 auto;}
@@ -1179,7 +1181,7 @@ def admin_panel():
 </head>
 <body>
 <div class="wrap">
-  <h1>SnapFetch Control Panel</h1>
+  <h1>ReelGrabo Control Panel</h1>
   <div class="card" id="loginCard">
     <h2>Admin Login</h2>
     <div class="row">
