@@ -21,4 +21,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 
 EXPOSE 7860
-CMD ["sh", "-c", "mkdir -p /tmp/warp && cd /tmp/warp && (wgcf register --accept-tos && wgcf generate && printf '\\n[Socks5]\\nBindAddress = 127.0.0.1:1080\\n' >> wgcf-profile.conf && wireproxy -c wgcf-profile.conf &) || true; cd /app && node /opt/bgutil/server/build/main.js --port 4416 --host 127.0.0.1 & uvicorn main:app --host 0.0.0.0 --port 7860"]
+CMD ["sh", "-c", "(mkdir -p /tmp/warp && cd /tmp/warp && wgcf register --accept-tos && wgcf generate && printf '\\n[Socks5]\\nBindAddress = 127.0.0.1:1080\\n' >> wgcf-profile.conf && wireproxy -c wgcf-profile.conf) & node /opt/bgutil/server/build/main.js --port 4416 --host 127.0.0.1 & uvicorn main:app --app-dir /app --host 0.0.0.0 --port 7860"]
