@@ -29,6 +29,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
 )
 
 INVIDIOUS_INSTANCES = [
@@ -378,6 +379,7 @@ async def fetch_youtube_free(vid: str) -> dict | None:
 
     audio_source = audio_formats[0]["url"] if audio_formats and not audio_formats[0].get("is_api_path") else preview_url
     audio_formats = ensure_mp3_formats(audio_formats, audio_source)
+    stream_preview = f"/api/proxy-download?inline=1&url={quote(preview_url, safe='')}" if preview_url else None
 
     return {
         "title": title,
@@ -385,7 +387,7 @@ async def fetch_youtube_free(vid: str) -> dict | None:
         "duration": duration,
         "uploader": uploader,
         "platform": "YouTube",
-        "preview_url": preview_url,
+        "preview_url": stream_preview,
         "video_formats": video_formats,
         "audio_formats": audio_formats,
     }
@@ -528,6 +530,7 @@ def fetch_ytdlp_sync(url: str) -> dict:
 
     audio_source = audio_formats[0]["url"] if audio_formats and not audio_formats[0].get("is_api_path") else preview_url
     audio_formats = ensure_mp3_formats(audio_formats, audio_source)
+    stream_preview = f"/api/proxy-download?inline=1&url={quote(preview_url, safe='')}" if preview_url else None
 
     return {
         "title": info.get("title", "Video"),
@@ -535,7 +538,7 @@ def fetch_ytdlp_sync(url: str) -> dict:
         "duration": info.get("duration"),
         "uploader": info.get("uploader"),
         "platform": info.get("extractor_key"),
-        "preview_url": preview_url,
+        "preview_url": stream_preview,
         "video_formats": video_formats,
         "audio_formats": audio_formats,
     }
@@ -672,27 +675,53 @@ async def proxy_download(
     filename: str = Query("download.mp4"),
     inline: int = Query(0),
 ):
-    check_rate_limit(request, "dl", limit=20, window_sec=60)
+    check_rate_limit(request, "stream" if inline else "dl", limit=80 if inline else 20, window_sec=60)
     url = validate_http_url(url)
     safe_name = sanitize_filename(filename, "download.mp4")
 
+    req_headers = dict(BROWSER_HEADERS)
+    range_hdr = request.headers.get("range")
+    if inline and range_hdr:
+        req_headers["Range"] = range_hdr
+
     warp = get_warp_proxy() if "googlevideo.com" in url else None
-    client_kwargs = {"follow_redirects": True, "timeout": 60.0, "headers": BROWSER_HEADERS}
+    client_kwargs = {"follow_redirects": True, "timeout": 60.0}
     if warp:
         client_kwargs["proxy"] = warp
 
+    if inline:
+        client = httpx.AsyncClient(**client_kwargs)
+        req = client.build_request("GET", url, headers=req_headers)
+        resp = await client.send(req, stream=True)
+        resp_headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+        }
+        for h_name in ("content-range", "content-length"):
+            if h_name in resp.headers:
+                resp_headers[h_name.title()] = resp.headers[h_name]
+        media_ct = resp.headers.get("content-type", "video/mp4")
+
+        async def stream_inline():
+            try:
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    yield chunk
+            finally:
+                await resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            stream_inline(),
+            status_code=resp.status_code,
+            media_type=media_ct,
+            headers=resp_headers,
+        )
+
     async def stream_file():
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        async with httpx.AsyncClient(**client_kwargs, headers=req_headers) as client:
             async with client.stream("GET", url) as resp:
                 async for chunk in resp.aiter_bytes(chunk_size=65536):
                     yield chunk
-
-    if inline:
-        return StreamingResponse(
-            stream_file(),
-            media_type="video/mp4",
-            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
-        )
 
     return StreamingResponse(
         stream_file(),
