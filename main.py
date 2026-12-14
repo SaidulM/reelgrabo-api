@@ -51,6 +51,14 @@ _active_nodes: dict[str, dict] = {}
 FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
 COOKIE_FILE_PATH = "/tmp/cookies.txt"
 
+
+def get_warp_proxy() -> str | None:
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=0.2):
+            return "socks5://127.0.0.1:1080"
+    except Exception:
+        return None
+
 if os.getenv("SITE_COOKIES"):
     try:
         with open(COOKIE_FILE_PATH, "w", encoding="utf-8") as cf:
@@ -180,7 +188,11 @@ async def fetch_youtube_free(vid: str) -> dict | None:
     uploader = None
     preview_url = None
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=5.0, headers=BROWSER_HEADERS) as client:
+    warp = get_warp_proxy()
+    client_kwargs = {"follow_redirects": True, "timeout": 6.0, "headers": BROWSER_HEADERS}
+    if warp:
+        client_kwargs["proxy"] = warp
+    async with httpx.AsyncClient(**client_kwargs) as client:
         async def get_piped():
             for base in PIPED_INSTANCES:
                 try:
@@ -421,6 +433,9 @@ def fetch_ytdlp_sync(url: str) -> dict:
     }
     if os.path.exists(COOKIE_FILE_PATH):
         ydl_opts["cookiefile"] = COOKIE_FILE_PATH
+    warp = get_warp_proxy()
+    if warp:
+        ydl_opts["proxy"] = warp
     try:
         import curl_cffi  # noqa: F401
         from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -532,9 +547,11 @@ def fetch_ytdlp_sync(url: str) -> dict:
 
 
 def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
-    for client_name in ("ANDROID_VR",):
+    warp = get_warp_proxy()
+    proxies = {"http": warp, "https": warp} if warp else None
+    for client_name in ("ANDROID_VR", "IOS"):
         try:
-            yt = YouTube(url, client=client_name)
+            yt = YouTube(url, client=client_name, proxies=proxies) if proxies else YouTube(url, client=client_name)
             streams = yt.streams
             if not streams:
                 continue
@@ -661,8 +678,13 @@ async def proxy_download(
     url = validate_http_url(url)
     safe_name = sanitize_filename(filename, "download.mp4")
 
+    warp = get_warp_proxy() if "googlevideo.com" in url else None
+    client_kwargs = {"follow_redirects": True, "timeout": 60.0, "headers": BROWSER_HEADERS}
+    if warp:
+        client_kwargs["proxy"] = warp
+
     async def stream_file():
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, headers=BROWSER_HEADERS) as client:
+        async with httpx.AsyncClient(**client_kwargs) as client:
             async with client.stream("GET", url) as resp:
                 async for chunk in resp.aiter_bytes(chunk_size=65536):
                     yield chunk
