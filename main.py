@@ -53,11 +53,7 @@ COOKIE_FILE_PATH = "/tmp/cookies.txt"
 
 
 def get_warp_proxy() -> str | None:
-    try:
-        with socket.create_connection(("127.0.0.1", 1080), timeout=0.2):
-            return "socks5://127.0.0.1:1080"
-    except Exception:
-        return None
+    return None
 
 if os.getenv("SITE_COOKIES"):
     try:
