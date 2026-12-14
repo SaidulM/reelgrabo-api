@@ -422,6 +422,7 @@ def fetch_ytdlp_sync(url: str) -> dict:
     if os.path.exists(COOKIE_FILE_PATH):
         ydl_opts["cookiefile"] = COOKIE_FILE_PATH
     try:
+        import curl_cffi  # noqa: F401
         from yt_dlp.networking.impersonate import ImpersonateTarget
         ydl_opts["impersonate"] = ImpersonateTarget("chrome")
     except Exception:
