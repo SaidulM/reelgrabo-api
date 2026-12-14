@@ -10,6 +10,7 @@ import socket
 import time
 import httpx
 import yt_dlp
+from pytubefix import YouTube
 
 app = FastAPI(title="SnapFetch Universal Downloader API")
 
@@ -486,12 +487,110 @@ def fetch_ytdlp_sync(url: str) -> dict:
     }
 
 
+def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
+    for client_name in ("ANDROID_VR", "IOS", "ANDROID"):
+        try:
+            yt = YouTube(url, client=client_name)
+            streams = yt.streams
+            if not streams:
+                continue
+
+            video_formats = []
+            audio_formats = []
+            seen_v = set()
+            seen_a = set()
+            preview_url = None
+
+            # Progressive streams (video + audio)
+            for s in streams.filter(progressive=True).order_by("resolution").desc():
+                res = s.resolution or "360p"
+                h = int(re.sub(r"\D", "", res) or 360)
+                ext = s.subtype or "mp4"
+                label = f"{res} ({ext.upper()})"
+                if label not in seen_v and s.url:
+                    seen_v.add(label)
+                    video_formats.append({
+                        "format_id": str(s.itag),
+                        "label": label,
+                        "height": h,
+                        "ext": ext,
+                        "url": s.url,
+                    })
+                    if not preview_url and ext == "mp4":
+                        preview_url = f"/api/proxy-download?inline=1&url={quote(s.url, safe='')}"
+
+            # Audio-only streams
+            best_audio_url = None
+            for s in streams.filter(only_audio=True).order_by("abr").desc():
+                if not s.url:
+                    continue
+                abr_str = s.abr or "128kbps"
+                abr = int(re.sub(r"\D", "", abr_str) or 128)
+                ext = s.subtype or "m4a"
+                label = f"{abr}kbps ({ext.upper()})"
+                if label not in seen_a:
+                    seen_a.add(label)
+                    audio_formats.append({
+                        "format_id": str(s.itag),
+                        "label": label,
+                        "abr": abr,
+                        "ext": ext,
+                        "url": s.url,
+                    })
+                if ext == "mp4" or ext == "m4a" or not best_audio_url:
+                    if not best_audio_url:
+                        best_audio_url = s.url
+
+            # Adaptive HD video-only streams merged with best audio
+            if best_audio_url:
+                for s in streams.filter(only_video=True, file_extension="mp4").order_by("resolution").desc():
+                    if not s.url or not s.resolution:
+                        continue
+                    h = int(re.sub(r"\D", "", s.resolution) or 0)
+                    if 480 <= h <= 2160:
+                        label = f"{h}p (MP4 HD)"
+                        if label not in seen_v:
+                            seen_v.add(label)
+                            merge_path = f"/api/merge-download?vurl={quote(s.url, safe='')}&aurl={quote(best_audio_url, safe='')}"
+                            video_formats.append({
+                                "format_id": str(s.itag),
+                                "label": label,
+                                "height": h,
+                                "ext": "mp4",
+                                "url": merge_path,
+                                "is_api_path": True,
+                            })
+
+            if not video_formats and not audio_formats:
+                continue
+
+            video_formats.sort(key=lambda x: x["height"], reverse=True)
+            audio_formats.sort(key=lambda x: x["abr"], reverse=True)
+
+            return {
+                "title": yt.title or "YouTube Video",
+                "thumbnail": yt.thumbnail_url,
+                "duration": yt.length,
+                "uploader": yt.author,
+                "platform": "YouTube",
+                "preview_url": preview_url,
+                "video_formats": video_formats,
+                "audio_formats": audio_formats,
+            }
+        except Exception:
+            continue
+    return None
+
+
 @app.get("/api/info")
 async def get_video_info(request: Request, url: str = Query(..., description="Video URL from any platform")):
     check_rate_limit(request, "info", limit=12, window_sec=60)
     url = validate_http_url(url)
     vid = extract_youtube_id(url)
     if vid:
+        pt_res = await asyncio.to_thread(fetch_youtube_pytubefix_sync, f"https://www.youtube.com/watch?v={vid}")
+        if pt_res:
+            return pt_res
         yt_res = await fetch_youtube_free(vid)
         if yt_res:
             return yt_res
@@ -508,7 +607,12 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
 
 
 @app.get("/api/proxy-download")
-async def proxy_download(request: Request, url: str = Query(...), filename: str = Query("download.mp4")):
+async def proxy_download(
+    request: Request,
+    url: str = Query(...),
+    filename: str = Query("download.mp4"),
+    inline: int = Query(0),
+):
     check_rate_limit(request, "dl", limit=20, window_sec=60)
     url = validate_http_url(url)
     safe_name = sanitize_filename(filename, "download.mp4")
@@ -518,6 +622,13 @@ async def proxy_download(request: Request, url: str = Query(...), filename: str 
             async with client.stream("GET", url) as resp:
                 async for chunk in resp.aiter_bytes(chunk_size=65536):
                     yield chunk
+
+    if inline:
+        return StreamingResponse(
+            stream_file(),
+            media_type="video/mp4",
+            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+        )
 
     return StreamingResponse(
         stream_file(),
