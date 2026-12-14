@@ -1,8 +1,12 @@
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-import yt_dlp
+from urllib.parse import quote, urlparse, parse_qs
+import asyncio
+import re
+import subprocess
 import httpx
+import yt_dlp
 
 app = FastAPI(title="SnapFetch Universal Downloader API")
 
@@ -14,34 +18,225 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+INVIDIOUS_INSTANCES = [
+    "https://yt.chocolatemoo53.com",
+]
+
+PIPED_INSTANCES = [
+    "https://api.piped.private.coffee",
+    "https://pipedapi.ducks.party",
+]
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+}
+
 
 @app.get("/")
 def health_check():
     return {"status": "online", "service": "SnapFetch API"}
 
 
-@app.get("/api/info")
-def get_video_info(url: str = Query(..., description="Video URL from any platform")):
+def extract_youtube_id(url: str) -> str | None:
+    patterns = [
+        r"(?:v=|/v/|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})",
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def is_tiktok_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "tiktok.com" in host
+
+
+async def fetch_youtube_free(vid: str) -> dict | None:
+    video_formats = []
+    audio_formats = []
+    seen_v = set()
+    seen_a = set()
+    title = "YouTube Video"
+    thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    duration = None
+    uploader = None
+    preview_url = None
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=10.0, headers=BROWSER_HEADERS) as client:
+        # Query Piped & Invidious concurrently
+        async def get_piped():
+            for base in PIPED_INSTANCES:
+                try:
+                    r = await client.get(f"{base}/streams/{vid}")
+                    if r.status_code == 200:
+                        return base, r.json()
+                except Exception:
+                    continue
+            return None, None
+
+        async def get_invidious():
+            for base in INVIDIOUS_INSTANCES:
+                try:
+                    r = await client.get(f"{base}/api/v1/videos/{vid}")
+                    if r.status_code == 200:
+                        return base, r.json()
+                except Exception:
+                    continue
+            return None, None
+
+        (p_base, p_data), (i_base, i_data) = await asyncio.gather(get_piped(), get_invidious())
+
+        if p_data:
+            title = p_data.get("title") or title
+            thumbnail = p_data.get("thumbnailUrl") or thumbnail
+            duration = p_data.get("duration") or duration
+            uploader = p_data.get("uploader") or uploader
+            for v in p_data.get("videoStreams", []):
+                if not v.get("videoOnly") and v.get("url") and v.get("format") != "HLS":
+                    q = v.get("quality") or "Video"
+                    ext = "mp4" if "MP4" in str(v.get("format", "")).upper() else "webm"
+                    label = f"{q} ({ext.upper()})"
+                    if label not in seen_v:
+                        seen_v.add(label)
+                        video_formats.append({
+                            "format_id": q,
+                            "label": label,
+                            "height": int(re.sub(r"\D", "", q) or 360),
+                            "ext": ext,
+                            "url": v["url"],
+                        })
+                        if not preview_url and ext == "mp4":
+                            preview_url = v["url"]
+
+        if i_data and i_base:
+            title = i_data.get("title") or title
+            duration = i_data.get("lengthSeconds") or duration
+            uploader = i_data.get("author") or uploader
+            thumbs = i_data.get("videoThumbnails") or []
+            if thumbs:
+                thumbnail = thumbs[0].get("url") or thumbnail
+
+            best_audio_proxy = None
+            for f in i_data.get("adaptiveFormats", []):
+                ftype = f.get("type", "")
+                itag = f.get("itag")
+                if not itag:
+                    continue
+                proxy_u = f"{i_base}/latest_version?id={vid}&itag={itag}&local=true"
+
+                if ftype.startswith("audio/"):
+                    abr = int((f.get("bitrate") or 0) / 1000)
+                    ext = "m4a" if "mp4" in ftype else "webm"
+                    label = f"{abr}kbps ({ext.upper()})" if abr else ext.upper()
+                    if label not in seen_a:
+                        seen_a.add(label)
+                        audio_formats.append({
+                            "format_id": str(itag),
+                            "label": label,
+                            "abr": abr,
+                            "ext": ext,
+                            "url": proxy_u,
+                        })
+                    if ext == "m4a" and not best_audio_proxy:
+                        best_audio_proxy = proxy_u
+
+            if best_audio_proxy:
+                for f in i_data.get("adaptiveFormats", []):
+                    ftype = f.get("type", "")
+                    itag = f.get("itag")
+                    qlabel = f.get("qualityLabel") or ""
+                    if ftype.startswith("video/mp4") and itag and qlabel:
+                        h = int(re.sub(r"\D", "", qlabel) or 0)
+                        if h >= 480 and h <= 1080:
+                            label = f"{h}p (MP4 HD)"
+                            if label not in seen_v:
+                                seen_v.add(label)
+                                v_proxy = f"{i_base}/latest_version?id={vid}&itag={itag}&local=true"
+                                merge_path = f"/api/merge-download?vurl={quote(v_proxy, safe='')}&aurl={quote(best_audio_proxy, safe='')}"
+                                video_formats.append({
+                                    "format_id": str(itag),
+                                    "label": label,
+                                    "height": h,
+                                    "ext": "mp4",
+                                    "url": merge_path,
+                                    "is_api_path": True,
+                                })
+
+    if not video_formats and not audio_formats:
+        return None
+
+    video_formats.sort(key=lambda x: x["height"], reverse=True)
+    audio_formats.sort(key=lambda x: x["abr"], reverse=True)
+    if not preview_url and video_formats:
+        for vf in video_formats:
+            if not vf.get("is_api_path"):
+                preview_url = vf["url"]
+                break
+
+    return {
+        "title": title,
+        "thumbnail": thumbnail,
+        "duration": duration,
+        "uploader": uploader,
+        "platform": "YouTube",
+        "preview_url": preview_url,
+        "video_formats": video_formats,
+        "audio_formats": audio_formats,
+    }
+
+
+async def fetch_tiktok_free(url: str) -> dict | None:
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0, headers=BROWSER_HEADERS) as client:
+            r = await client.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1})
+            if r.status_code != 200:
+                return None
+            payload = r.json()
+            if payload.get("code") != 0 or not payload.get("data"):
+                return None
+            d = payload["data"]
+            video_formats = []
+            if d.get("hdplay"):
+                video_formats.append({"format_id": "hd", "label": "HD No Watermark (MP4)", "height": 1080, "ext": "mp4", "url": d["hdplay"]})
+            if d.get("play"):
+                video_formats.append({"format_id": "sd", "label": "Standard No Watermark (MP4)", "height": 720, "ext": "mp4", "url": d["play"]})
+            audio_formats = []
+            if d.get("music"):
+                audio_formats.append({"format_id": "mp3", "label": "Original Audio (MP3)", "abr": 128, "ext": "mp3", "url": d["music"]})
+
+            return {
+                "title": d.get("title") or "TikTok Video",
+                "thumbnail": d.get("cover"),
+                "duration": d.get("duration"),
+                "uploader": (d.get("author") or {}).get("nickname"),
+                "platform": "TikTok",
+                "preview_url": d.get("play") or d.get("hdplay"),
+                "video_formats": video_formats,
+                "audio_formats": audio_formats,
+            }
+    except Exception:
+        return None
+
+
+def fetch_ytdlp_sync(url: str) -> dict:
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "socket_timeout": 15,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        },
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "tv_embedded"]
-            }
-        },
+        "socket_timeout": 12,
+        "http_headers": BROWSER_HEADERS,
     }
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not fetch video: {str(e)}")
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        ydl_opts["impersonate"] = ImpersonateTarget("chrome")
+    except Exception:
+        pass
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
 
     formats = info.get("formats", [])
     video_formats = []
@@ -52,12 +247,11 @@ def get_video_info(url: str = Query(..., description="Video URL from any platfor
     for f in formats:
         vcodec = f.get("vcodec", "none")
         acodec = f.get("acodec", "none")
-        ext = f.get("ext", "")
+        ext = f.get("ext", "mp4")
         direct_url = f.get("url")
-        if not direct_url:
+        if not direct_url or f.get("protocol", "").startswith("m3u8"):
             continue
 
-        # Video with audio (progressive)
         if vcodec != "none" and acodec != "none":
             height = f.get("height") or 0
             label = f"{height}p ({ext.upper()})" if height else ext.upper()
@@ -68,11 +262,8 @@ def get_video_info(url: str = Query(..., description="Video URL from any platfor
                     "label": label,
                     "height": height,
                     "ext": ext,
-                    "filesize": f.get("filesize") or f.get("filesize_approx"),
                     "url": direct_url,
                 })
-
-        # Audio only
         elif vcodec == "none" and acodec != "none":
             abr = int(f.get("abr") or 0)
             label = f"{abr}kbps ({ext.upper()})" if abr else ext.upper()
@@ -83,12 +274,38 @@ def get_video_info(url: str = Query(..., description="Video URL from any platfor
                     "label": label,
                     "abr": abr,
                     "ext": ext,
-                    "filesize": f.get("filesize") or f.get("filesize_approx"),
                     "url": direct_url,
                 })
 
+    # Fallback: if site only provides video-only + audio-only, pair them via merge-download
+    if not video_formats and audio_formats:
+        audio_formats.sort(key=lambda x: x["abr"], reverse=True)
+        best_a = audio_formats[0]["url"]
+        for f in formats:
+            if f.get("vcodec", "none") != "none" and f.get("acodec", "none") == "none" and f.get("url"):
+                height = f.get("height") or 0
+                if height >= 360 and height <= 1080:
+                    label = f"{height}p (MP4 HD)"
+                    if label not in seen_v:
+                        seen_v.add(label)
+                        merge_path = f"/api/merge-download?vurl={quote(f['url'], safe='')}&aurl={quote(best_a, safe='')}"
+                        video_formats.append({
+                            "format_id": f.get("format_id"),
+                            "label": label,
+                            "height": height,
+                            "ext": "mp4",
+                            "url": merge_path,
+                            "is_api_path": True,
+                        })
+
     video_formats.sort(key=lambda x: x["height"], reverse=True)
     audio_formats.sort(key=lambda x: x["abr"], reverse=True)
+
+    preview_url = None
+    for vf in video_formats:
+        if not vf.get("is_api_path"):
+            preview_url = vf["url"]
+            break
 
     return {
         "title": info.get("title", "Video"),
@@ -96,16 +313,35 @@ def get_video_info(url: str = Query(..., description="Video URL from any platfor
         "duration": info.get("duration"),
         "uploader": info.get("uploader"),
         "platform": info.get("extractor_key"),
-        "preview_url": video_formats[0]["url"] if video_formats else None,
+        "preview_url": preview_url,
         "video_formats": video_formats,
         "audio_formats": audio_formats,
     }
 
 
+@app.get("/api/info")
+async def get_video_info(url: str = Query(..., description="Video URL from any platform")):
+    vid = extract_youtube_id(url)
+    if vid:
+        yt_res = await fetch_youtube_free(vid)
+        if yt_res:
+            return yt_res
+
+    if is_tiktok_url(url):
+        tt_res = await fetch_tiktok_free(url)
+        if tt_res:
+            return tt_res
+
+    try:
+        return await asyncio.to_thread(fetch_ytdlp_sync, url)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not fetch video: {str(e)}")
+
+
 @app.get("/api/proxy-download")
 async def proxy_download(url: str = Query(...), filename: str = Query("download.mp4")):
     async def stream_file():
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, headers=BROWSER_HEADERS) as client:
             async with client.stream("GET", url) as resp:
                 async for chunk in resp.aiter_bytes(chunk_size=65536):
                     yield chunk
@@ -113,5 +349,47 @@ async def proxy_download(url: str = Query(...), filename: str = Query("download.
     return StreamingResponse(
         stream_file(),
         media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/merge-download")
+async def merge_download(
+    vurl: str = Query(...),
+    aurl: str = Query(...),
+    filename: str = Query("video_hd.mp4"),
+):
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel", "error",
+        "-i", vurl,
+        "-i", aurl,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-movflags", "frag_keyframe+empty_moov",
+        "-f", "mp4",
+        "pipe:1",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    async def stream_merged():
+        try:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+
+    return StreamingResponse(
+        stream_merged(),
+        media_type="video/mp4",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
