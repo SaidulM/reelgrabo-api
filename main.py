@@ -1,11 +1,12 @@
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from urllib.parse import quote, urlparse, parse_qs
+from urllib.parse import quote, urlparse
 from collections import defaultdict
 import asyncio
+import ipaddress
 import re
-import subprocess
+import socket
 import time
 import httpx
 import yt_dlp
@@ -27,38 +28,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Application-layer DDoS / bot flood protection & RAM guard
-_rate_buckets: dict[str, list[float]] = defaultdict(list)
-FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
-
-
-def get_client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
-def check_rate_limit(request: Request, bucket: str, limit: int, window_sec: int = 60) -> None:
-    ip = get_client_ip(request)
-    key = f"{bucket}:{ip}"
-    now = time.monotonic()
-    recent = [t for t in _rate_buckets[key] if now - t < window_sec]
-    if len(recent) >= limit:
-        _rate_buckets[key] = recent
-        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute before trying again.")
-    recent.append(now)
-    _rate_buckets[key] = recent
-
-
-def validate_http_url(url: str) -> str:
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="Invalid URL. Please enter a valid http/https link.")
-    return url.strip()
-
 INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
 ]
 
 PIPED_INSTANCES = [
@@ -69,6 +42,68 @@ PIPED_INSTANCES = [
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 }
+
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
+
+
+def get_client_ip(request: Request) -> str:
+    # Prefer Cloudflare edge header or rightmost proxy-appended XFF to prevent spoofing
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip:
+        return cf_ip.strip()
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return request.client.host if request.client else "unknown"
+
+
+def check_rate_limit(request: Request, bucket: str, limit: int, window_sec: int = 60) -> None:
+    ip = get_client_ip(request)
+    key = f"{bucket}:{ip}"
+    now = time.monotonic()
+    # Prune stale buckets periodically to prevent unbounded memory growth
+    if len(_rate_buckets) > 2000:
+        stale = [k for k, ts in _rate_buckets.items() if not ts or now - ts[-1] >= window_sec]
+        for k in stale:
+            del _rate_buckets[k]
+
+    recent = [t for t in _rate_buckets[key] if now - t < window_sec]
+    if len(recent) >= limit:
+        _rate_buckets[key] = recent
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute before trying again.")
+    recent.append(now)
+    _rate_buckets[key] = recent
+
+
+def sanitize_filename(name: str, default: str = "download.mp4") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", (name or "").strip())
+    return cleaned[:80] or default
+
+
+def validate_http_url(url: str) -> str:
+    u = url.strip()
+    parsed = urlparse(u)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Invalid URL. Please enter a valid http/https link.")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        raise HTTPException(status_code=400, detail="Forbidden target host.")
+    # SSRF protection: block private, loopback, link-local, and reserved IPs
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip_str = info[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                raise HTTPException(status_code=400, detail="Forbidden target address.")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not resolve URL host.")
+    return u
 
 
 @app.get("/")
@@ -103,14 +138,15 @@ async def fetch_youtube_free(vid: str) -> dict | None:
     uploader = None
     preview_url = None
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=10.0, headers=BROWSER_HEADERS) as client:
-        # Query Piped & Invidious concurrently
+    async with httpx.AsyncClient(follow_redirects=True, timeout=8.0, headers=BROWSER_HEADERS) as client:
         async def get_piped():
             for base in PIPED_INSTANCES:
                 try:
                     r = await client.get(f"{base}/streams/{vid}")
                     if r.status_code == 200:
-                        return base, r.json()
+                        d = r.json()
+                        if d.get("videoStreams") or d.get("audioStreams"):
+                            return base, d
                 except Exception:
                     continue
             return None, None
@@ -120,7 +156,9 @@ async def fetch_youtube_free(vid: str) -> dict | None:
                 try:
                     r = await client.get(f"{base}/api/v1/videos/{vid}")
                     if r.status_code == 200:
-                        return base, r.json()
+                        d = r.json()
+                        if d.get("adaptiveFormats") or d.get("formatStreams"):
+                            return base, d
                 except Exception:
                     continue
             return None, None
@@ -132,22 +170,56 @@ async def fetch_youtube_free(vid: str) -> dict | None:
             thumbnail = p_data.get("thumbnailUrl") or thumbnail
             duration = p_data.get("duration") or duration
             uploader = p_data.get("uploader") or uploader
+            best_piped_audio = None
+            for a in p_data.get("audioStreams", []):
+                if a.get("url"):
+                    abr = int((a.get("bitrate") or 0) / 1000)
+                    ext = "m4a" if "M4A" in str(a.get("format", "")).upper() else "webm"
+                    label = f"{abr}kbps ({ext.upper()})" if abr else ext.upper()
+                    if label not in seen_a:
+                        seen_a.add(label)
+                        audio_formats.append({
+                            "format_id": str(abr),
+                            "label": label,
+                            "abr": abr,
+                            "ext": ext,
+                            "url": a["url"],
+                        })
+                    if not best_piped_audio:
+                        best_piped_audio = a["url"]
+
             for v in p_data.get("videoStreams", []):
-                if not v.get("videoOnly") and v.get("url") and v.get("format") != "HLS":
-                    q = v.get("quality") or "Video"
-                    ext = "mp4" if "MP4" in str(v.get("format", "")).upper() else "webm"
+                if not v.get("url") or v.get("format") == "HLS":
+                    continue
+                q = v.get("quality") or "Video"
+                h = int(re.sub(r"\D", "", q) or 360)
+                ext = "mp4" if "MP4" in str(v.get("format", "")).upper() else "webm"
+                if not v.get("videoOnly"):
                     label = f"{q} ({ext.upper()})"
                     if label not in seen_v:
                         seen_v.add(label)
                         video_formats.append({
                             "format_id": q,
                             "label": label,
-                            "height": int(re.sub(r"\D", "", q) or 360),
+                            "height": h,
                             "ext": ext,
                             "url": v["url"],
                         })
                         if not preview_url and "odycdn.com" not in v["url"]:
                             preview_url = v["url"]
+                elif best_piped_audio and 360 <= h <= 1080:
+                    label = f"{q} (MP4 HD)"
+                    if label not in seen_v:
+                        seen_v.add(label)
+                        merge_path = f"/api/merge-download?vurl={quote(v['url'], safe='')}&aurl={quote(best_piped_audio, safe='')}"
+                        video_formats.append({
+                            "format_id": q,
+                            "label": label,
+                            "height": h,
+                            "ext": "mp4",
+                            "url": merge_path,
+                            "is_api_path": True,
+                        })
 
         if i_data and i_base:
             title = i_data.get("title") or title
@@ -156,6 +228,25 @@ async def fetch_youtube_free(vid: str) -> dict | None:
             thumbs = i_data.get("videoThumbnails") or []
             if thumbs:
                 thumbnail = thumbs[0].get("url") or thumbnail
+
+            for f in i_data.get("formatStreams", []):
+                itag = f.get("itag")
+                qlabel = f.get("qualityLabel") or "360p"
+                if itag:
+                    proxy_u = f"{i_base}/latest_version?id={vid}&itag={itag}&local=true"
+                    h = int(re.sub(r"\D", "", qlabel) or 360)
+                    label = f"{qlabel} (MP4)"
+                    if label not in seen_v:
+                        seen_v.add(label)
+                        video_formats.append({
+                            "format_id": str(itag),
+                            "label": label,
+                            "height": h,
+                            "ext": "mp4",
+                            "url": proxy_u,
+                        })
+                        if not preview_url:
+                            preview_url = proxy_u
 
             best_audio_proxy = None
             for f in i_data.get("adaptiveFormats", []):
@@ -188,7 +279,7 @@ async def fetch_youtube_free(vid: str) -> dict | None:
                     qlabel = f.get("qualityLabel") or ""
                     if ftype.startswith("video/mp4") and itag and qlabel:
                         h = int(re.sub(r"\D", "", qlabel) or 0)
-                        if h >= 480 and h <= 1080:
+                        if 480 <= h <= 1080:
                             label = f"{h}p (MP4 HD)"
                             if label not in seen_v:
                                 seen_v.add(label)
@@ -302,16 +393,22 @@ def fetch_ytdlp_sync(url: str) -> dict:
     seen_a = set()
 
     for f in formats:
-        vcodec = f.get("vcodec", "none")
-        acodec = f.get("acodec", "none")
-        ext = f.get("ext", "mp4")
+        vcodec = f.get("vcodec") or "unknown"
+        acodec = f.get("acodec") or "unknown"
+        ext = f.get("ext") or "mp4"
         direct_url = f.get("url")
-        if not direct_url or f.get("protocol", "").startswith("m3u8"):
+        proto = f.get("protocol") or ""
+        if not direct_url or proto.startswith("m3u8"):
             continue
 
         if vcodec != "none" and acodec != "none":
             height = f.get("height") or 0
-            label = f"{height}p ({ext.upper()})" if height else ext.upper()
+            if height:
+                label = f"{height}p ({ext.upper()})"
+            else:
+                note = str(f.get("format_note") or f.get("format_id") or "Video").upper()
+                label = f"{note} ({ext.upper()})"
+                height = 720 if "HD" in note else 360
             if label not in seen_v:
                 seen_v.add(label)
                 video_formats.append({
@@ -334,22 +431,25 @@ def fetch_ytdlp_sync(url: str) -> dict:
                     "url": direct_url,
                 })
 
-    # Fallback: if site only provides video-only + audio-only, pair them via merge-download
     if not video_formats and audio_formats:
         audio_formats.sort(key=lambda x: x["abr"], reverse=True)
         best_a = audio_formats[0]["url"]
         for f in formats:
-            if f.get("vcodec", "none") != "none" and f.get("acodec", "none") == "none" and f.get("url"):
+            vcodec = f.get("vcodec") or "unknown"
+            acodec = f.get("acodec") or "unknown"
+            proto = f.get("protocol") or ""
+            if vcodec != "none" and acodec == "none" and f.get("url") and not proto.startswith("m3u8"):
                 height = f.get("height") or 0
-                if height >= 360 and height <= 1080:
-                    label = f"{height}p (MP4 HD)"
+                note = str(f.get("format_note") or f.get("format_id") or "HD").upper()
+                if height == 0 or (240 <= height <= 1080):
+                    label = f"{height}p (MP4 HD)" if height else f"{note} (MP4)"
                     if label not in seen_v:
                         seen_v.add(label)
                         merge_path = f"/api/merge-download?vurl={quote(f['url'], safe='')}&aurl={quote(best_a, safe='')}"
                         video_formats.append({
                             "format_id": f.get("format_id"),
                             "label": label,
-                            "height": height,
+                            "height": height or 720,
                             "ext": "mp4",
                             "url": merge_path,
                             "is_api_path": True,
@@ -363,6 +463,16 @@ def fetch_ytdlp_sync(url: str) -> dict:
         if not vf.get("is_api_path"):
             preview_url = vf["url"]
             break
+
+    if not audio_formats and preview_url:
+        audio_formats.append({
+            "format_id": "mp3-192",
+            "label": "192kbps (MP3)",
+            "abr": 192,
+            "ext": "mp3",
+            "url": f"/api/audio-extract?url={quote(preview_url, safe='')}&bitrate=192k",
+            "is_api_path": True,
+        })
 
     return {
         "title": info.get("title", "Video"),
@@ -401,6 +511,8 @@ async def get_video_info(request: Request, url: str = Query(..., description="Vi
 async def proxy_download(request: Request, url: str = Query(...), filename: str = Query("download.mp4")):
     check_rate_limit(request, "dl", limit=20, window_sec=60)
     url = validate_http_url(url)
+    safe_name = sanitize_filename(filename, "download.mp4")
+
     async def stream_file():
         async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, headers=BROWSER_HEADERS) as client:
             async with client.stream("GET", url) as resp:
@@ -410,7 +522,7 @@ async def proxy_download(request: Request, url: str = Query(...), filename: str 
     return StreamingResponse(
         stream_file(),
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
 
 
@@ -424,6 +536,8 @@ async def merge_download(
     check_rate_limit(request, "dl", limit=20, window_sec=60)
     vurl = validate_http_url(vurl)
     aurl = validate_http_url(aurl)
+    safe_name = sanitize_filename(filename, "video_hd.mp4")
+
     cmd = [
         "ffmpeg",
         "-y",
@@ -458,7 +572,7 @@ async def merge_download(
     return StreamingResponse(
         stream_merged(),
         media_type="video/mp4",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
 
 
@@ -471,7 +585,9 @@ async def audio_extract(
 ):
     check_rate_limit(request, "dl", limit=20, window_sec=60)
     url = validate_http_url(url)
+    safe_name = sanitize_filename(filename, "audio.mp3")
     safe_bitrate = bitrate if bitrate in ("128k", "192k", "320k") else "192k"
+
     cmd = [
         "ffmpeg",
         "-y",
@@ -505,5 +621,5 @@ async def audio_extract(
     return StreamingResponse(
         stream_audio(),
         media_type="audio/mpeg",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
