@@ -146,7 +146,7 @@ async def fetch_youtube_free(vid: str) -> dict | None:
                             "ext": ext,
                             "url": v["url"],
                         })
-                        if not preview_url and ext == "mp4":
+                        if not preview_url and "odycdn.com" not in v["url"]:
                             preview_url = v["url"]
 
         if i_data and i_base:
