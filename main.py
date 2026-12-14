@@ -99,6 +99,27 @@ def sanitize_filename(name: str, default: str = "download.mp4") -> str:
     return cleaned[:80] or default
 
 
+def ensure_mp3_formats(audio_formats: list[dict], source_url: str | None) -> list[dict]:
+    """Prepend universal 320/192/128kbps MP3 options so every video has playable MP3 audio."""
+    if not source_url:
+        return audio_formats
+    has_mp3 = any((a.get("ext") or "").lower() == "mp3" for a in audio_formats)
+    if has_mp3:
+        return audio_formats
+    mp3_opts = [
+        {
+            "format_id": f"mp3-{br}",
+            "label": f"{br}kbps (MP3)",
+            "abr": br,
+            "ext": "mp3",
+            "url": f"/api/audio-extract?url={quote(source_url, safe='')}&bitrate={br}k",
+            "is_api_path": True,
+        }
+        for br in (320, 192, 128)
+    ]
+    return mp3_opts + audio_formats
+
+
 def validate_http_url(url: str) -> str:
     u = url.strip()
     parsed = urlparse(u)
@@ -355,23 +376,8 @@ async def fetch_youtube_free(vid: str) -> dict | None:
                 preview_url = vf["url"]
                 break
 
-    if not audio_formats and preview_url:
-        audio_formats.append({
-            "format_id": "mp3-192",
-            "label": "192kbps (MP3)",
-            "abr": 192,
-            "ext": "mp3",
-            "url": f"/api/audio-extract?url={quote(preview_url, safe='')}&bitrate=192k",
-            "is_api_path": True,
-        })
-        audio_formats.append({
-            "format_id": "mp3-128",
-            "label": "128kbps (MP3)",
-            "abr": 128,
-            "ext": "mp3",
-            "url": f"/api/audio-extract?url={quote(preview_url, safe='')}&bitrate=128k",
-            "is_api_path": True,
-        })
+    audio_source = audio_formats[0]["url"] if audio_formats and not audio_formats[0].get("is_api_path") else preview_url
+    audio_formats = ensure_mp3_formats(audio_formats, audio_source)
 
     return {
         "title": title,
@@ -520,15 +526,8 @@ def fetch_ytdlp_sync(url: str) -> dict:
             preview_url = vf["url"]
             break
 
-    if not audio_formats and preview_url:
-        audio_formats.append({
-            "format_id": "mp3-192",
-            "label": "192kbps (MP3)",
-            "abr": 192,
-            "ext": "mp3",
-            "url": f"/api/audio-extract?url={quote(preview_url, safe='')}&bitrate=192k",
-            "is_api_path": True,
-        })
+    audio_source = audio_formats[0]["url"] if audio_formats and not audio_formats[0].get("is_api_path") else preview_url
+    audio_formats = ensure_mp3_formats(audio_formats, audio_source)
 
     return {
         "title": info.get("title", "Video"),
@@ -583,7 +582,8 @@ def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
                     continue
                 abr_str = s.abr or "128kbps"
                 abr = int(re.sub(r"\D", "", abr_str) or 128)
-                ext = s.subtype or "m4a"
+                raw_ext = (s.subtype or "m4a").lower()
+                ext = "m4a" if raw_ext == "mp4" else raw_ext
                 label = f"{abr}kbps ({ext.upper()})"
                 if label not in seen_a:
                     seen_a.add(label)
@@ -594,7 +594,7 @@ def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
                         "ext": ext,
                         "url": s.url,
                     })
-                if ext == "mp4" or ext == "m4a" or not best_audio_url:
+                if ext == "m4a" or not best_audio_url:
                     if not best_audio_url:
                         best_audio_url = s.url
 
@@ -623,6 +623,8 @@ def fetch_youtube_pytubefix_sync(url: str) -> dict | None:
 
             video_formats.sort(key=lambda x: x["height"], reverse=True)
             audio_formats.sort(key=lambda x: x["abr"], reverse=True)
+            audio_source = best_audio_url or (video_formats[0]["url"] if video_formats and not video_formats[0].get("is_api_path") else None)
+            audio_formats = ensure_mp3_formats(audio_formats, audio_source)
 
             return {
                 "title": yt.title or "YouTube Video",
