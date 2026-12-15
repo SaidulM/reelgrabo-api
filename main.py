@@ -1,13 +1,16 @@
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from urllib.parse import quote, urlparse
 from collections import defaultdict
 import asyncio
+import base64
+import hashlib
 import hmac
 import ipaddress
 import os
 import re
+import secrets
 import socket
 import time
 import httpx
@@ -34,6 +37,19 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    path = request.url.path
+    if not path.startswith(("/api/proxy-download", "/api/merge-download", "/api/audio-extract", "/api/hls-download")):
+        response.headers["X-Frame-Options"] = "DENY"
+    if path.startswith(("/admin", "/api/admin")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
     "https://inv.nadeko.net",
@@ -57,14 +73,62 @@ _quota_config = {"limit": 5, "window_hours": 72}
 _runtime_vips: set[str] = {
     v.strip().lower() for v in os.getenv("VIP_USERS", "").split(",") if v.strip()
 }
+_pending_vip_requests: dict[str, float] = {}
+_FALLBACK_SIGNING_SECRET = secrets.token_hex(32)
 _stats = defaultdict(int)
 FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
 COOKIE_FILE_PATH = "/tmp/cookies.txt"
 
 
+def _get_signing_secret() -> bytes:
+    return (os.getenv("NODE_SECRET") or _FALLBACK_SIGNING_SECRET).encode("utf-8")
+
+
+def sign_vip_session(email: str, ttl_seconds: int = 30 * 86400) -> str:
+    clean = email.strip().lower()
+    exp = int(time.time()) + ttl_seconds
+    b64 = base64.urlsafe_b64encode(clean.encode("utf-8")).decode("ascii").rstrip("=")
+    payload = f"v1.{b64}.{exp}"
+    sig = hmac.new(_get_signing_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"{payload}.{sig}"
+
+
+def verify_vip_session(token: str) -> str | None:
+    parts = (token or "").strip().split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        return None
+    _, b64, exp_str, sig = parts
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return None
+    if int(time.time()) >= exp:
+        return None
+    payload = f"v1.{b64}.{exp_str}"
+    expected = hmac.new(_get_signing_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        pad = "=" * (-len(b64) % 4)
+        email = base64.urlsafe_b64decode(b64 + pad).decode("utf-8").strip().lower()
+    except Exception:
+        return None
+    if email and email in _runtime_vips:
+        return email
+    return None
+
+
 def is_vip_user(vip: str) -> bool:
-    clean = (vip or "").strip().lower()
-    return bool(clean and clean in _runtime_vips)
+    raw = (vip or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("v1."):
+        return verify_vip_session(raw) is not None
+    clean = raw.lower()
+    # Prevent Gmail spoofing when Google Sign-In is enabled: emails must use signed Google session
+    if os.getenv("GOOGLE_CLIENT_ID", "").strip() and "@" in clean:
+        return False
+    return clean in _runtime_vips
 
 
 def check_and_consume_quota(ip: str, is_metered: bool, vip: str) -> dict:
@@ -83,7 +147,7 @@ def check_and_consume_quota(ip: str, is_metered: bool, vip: str) -> dict:
         hrs_left = max(1, int((win_sec - (now - oldest)) // 3600) + 1)
         raise HTTPException(
             status_code=429,
-            detail=f"Free limit reached ({limit} YouTube/Instagram links per {_quota_config['window_hours'] // 24} days). Renews in ~{hrs_left}h, or enter VIP Access below.",
+            detail=f"You can download up to {limit} YouTube & Instagram videos every {_quota_config['window_hours'] // 24} days per device. Free limit reached — renews in ~{hrs_left}h, or unlock unlimited access on our VIP Access page.",
         )
     recent.append(now)
     _user_quotas[ip] = recent
@@ -1108,17 +1172,81 @@ async def get_video_info(
         raise HTTPException(status_code=400, detail=f"Could not fetch video: {str(e)}")
 
 
+@app.get("/api/vip/config")
+def vip_config():
+    return {"google_client_id": os.getenv("GOOGLE_CLIENT_ID", "").strip()}
+
+
+@app.get("/api/vip/status")
+def vip_status(vip: str = Query("")):
+    raw = (vip or "").strip()
+    if raw.startswith("v1."):
+        email = verify_vip_session(raw)
+        return {"active": email is not None, "email": email, "method": "google"}
+    if is_vip_user(raw):
+        return {"active": True, "email": raw.lower(), "method": "code"}
+    return {"active": False, "email": None}
+
+
+@app.post("/api/vip/google-login")
+async def vip_google_login(request: Request, payload: dict = Body(...)):
+    check_rate_limit(request, "viplogin", limit=15, window_sec=60)
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not client_id:
+        raise HTTPException(status_code=503, detail="Google Sign-In is not configured on the server yet.")
+    credential = str((payload or {}).get("credential") or "").strip()
+    if not credential:
+        raise HTTPException(status_code=400, detail="Missing Google credential.")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": credential})
+    if r.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid or expired Google sign-in token.")
+    info = r.json()
+    if info.get("aud") != client_id:
+        raise HTTPException(status_code=401, detail="Google token audience mismatch.")
+    if str(info.get("email_verified", "")).lower() != "true":
+        raise HTTPException(status_code=401, detail="Google account email is not verified.")
+
+    email = str(info.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=401, detail="Could not read email from Google account.")
+
+    if email not in _runtime_vips:
+        if len(_pending_vip_requests) > 200:
+            _pending_vip_requests.clear()
+        _pending_vip_requests[email] = time.time()
+        return {
+            "approved": False,
+            "email": email,
+            "message": f"Signed in as {email}, but VIP permission has not been granted by the admin yet.",
+        }
+
+    _pending_vip_requests.pop(email, None)
+    session_token = sign_vip_session(email)
+    return {
+        "approved": True,
+        "email": email,
+        "token": session_token,
+        "expires_days": 30,
+        "message": f"VIP access active for {email} (30-day session saved).",
+    }
+
+
 @app.get("/api/admin/state")
 def admin_state(token: str = Query(...)):
     verify_admin_token(token)
     now = time.monotonic()
     win_sec = max(1, int(_quota_config["window_hours"])) * 3600
     active_users = sum(1 for ts in _user_quotas.values() if any(now - t < win_sec for t in ts))
+    pending = [e for e in sorted(_pending_vip_requests.keys()) if e not in _runtime_vips]
     return {
         "stats": dict(_stats),
         "quota_config": _quota_config,
         "vips": sorted(_runtime_vips),
+        "pending_vips": pending,
         "vip_env_backup": ",".join(sorted(_runtime_vips)),
+        "google_signin_configured": bool(os.getenv("GOOGLE_CLIENT_ID", "").strip()),
         "active_users_in_window": active_users,
         "cache_size": len(_info_cache),
     }
@@ -1134,7 +1262,9 @@ def admin_vip(token: str = Query(...), email: str = Query(...), action: str = Qu
         _runtime_vips.discard(clean)
     else:
         _runtime_vips.add(clean)
-    return {"vips": sorted(_runtime_vips), "vip_env_backup": ",".join(sorted(_runtime_vips))}
+        _pending_vip_requests.pop(clean, None)
+    pending = [e for e in sorted(_pending_vip_requests.keys()) if e not in _runtime_vips]
+    return {"vips": sorted(_runtime_vips), "pending_vips": pending, "vip_env_backup": ",".join(sorted(_runtime_vips))}
 
 
 @app.post("/api/admin/settings")
@@ -1218,6 +1348,10 @@ def admin_panel():
         <button class="green" onclick="modVip('add')">Add Unlimited VIP</button>
       </div>
       <div id="vipList" style="margin-top:12px;"></div>
+      <div id="pendingBox" style="margin-top:14px;display:none;">
+        <h3 style="font-size:14px;color:#fbbf24;margin:0 0 6px;">Recent Google Sign-Ins Waiting for Approval</h3>
+        <div id="pendingList"></div>
+      </div>
       <p style="font-size:12px;color:#94a3b8;margin-top:12px;">To keep VIPs permanently across server restarts, copy this into Render Env Variable <b>VIP_USERS</b>:</p>
       <code id="vipBackup"></code>
     </div>
@@ -1245,22 +1379,45 @@ async function loadPanel() {
   `;
   document.getElementById("qLimit").value = d.quota_config.limit;
   document.getElementById("qDays").value = Math.round(d.quota_config.window_hours / 24);
-  renderVips(d.vips, d.vip_env_backup);
+  renderVips(d.vips, d.vip_env_backup, d.pending_vips || []);
 }
-function renderVips(vips, backup) {
+function renderVips(vips, backup, pending) {
   const el = document.getElementById("vipList");
   el.innerHTML = vips.length ? "" : "<p style='color:#94a3b8;'>No VIP users added yet.</p>";
   vips.forEach(v => {
     const row = document.createElement("div");
     row.className = "vip-item";
-    row.innerHTML = `<span>${v}</span>`;
+    const sp = document.createElement("span");
+    sp.textContent = v;
     const btn = document.createElement("button");
     btn.className = "danger";
     btn.textContent = "Remove";
     btn.onclick = () => modVip("remove", v);
+    row.appendChild(sp);
     row.appendChild(btn);
     el.appendChild(row);
   });
+  const pBox = document.getElementById("pendingBox");
+  const pList = document.getElementById("pendingList");
+  pList.innerHTML = "";
+  if (pending && pending.length) {
+    pBox.style.display = "block";
+    pending.forEach(p => {
+      const row = document.createElement("div");
+      row.className = "vip-item";
+      const sp = document.createElement("span");
+      sp.textContent = p;
+      const btn = document.createElement("button");
+      btn.className = "green";
+      btn.textContent = "Approve VIP";
+      btn.onclick = () => modVip("add", p);
+      row.appendChild(sp);
+      row.appendChild(btn);
+      pList.appendChild(row);
+    });
+  } else {
+    pBox.style.display = "none";
+  }
   document.getElementById("vipBackup").textContent = backup || "(none)";
 }
 async function modVip(action, val) {
@@ -1269,7 +1426,7 @@ async function modVip(action, val) {
   const r = await fetch(`/api/admin/vip?token=${encodeURIComponent(KEY)}&email=${encodeURIComponent(email)}&action=${action}`, {method:"POST"});
   const d = await r.json();
   if (!val) document.getElementById("vipInput").value = "";
-  renderVips(d.vips, d.vip_env_backup);
+  renderVips(d.vips, d.vip_env_backup, d.pending_vips || []);
 }
 async function saveSettings() {
   const limit = document.getElementById("qLimit").value;
@@ -1334,11 +1491,22 @@ async def proxy_download(
             headers=resp_headers,
         )
 
+    client = httpx.AsyncClient(**client_kwargs)
+    req = client.build_request("GET", url, headers=req_headers)
+    resp = await client.send(req, stream=True)
+    if resp.status_code >= 400:
+        code = resp.status_code
+        await resp.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Upstream media source returned HTTP {code}. Please re-fetch the link.")
+
     async def stream_file():
-        async with httpx.AsyncClient(**client_kwargs, headers=req_headers) as client:
-            async with client.stream("GET", url) as resp:
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
-                    yield chunk
+        try:
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
 
     return StreamingResponse(
         stream_file(),
