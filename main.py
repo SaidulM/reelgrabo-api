@@ -74,6 +74,7 @@ _runtime_vips: set[str] = {
     v.strip().lower() for v in os.getenv("VIP_USERS", "").split(",") if v.strip()
 }
 _pending_vip_requests: dict[str, float] = {}
+_vip_profiles: dict[str, dict] = {}
 _FALLBACK_SIGNING_SECRET = secrets.token_hex(32)
 _stats = defaultdict(int)
 FFMPEG_SEMAPHORE = asyncio.Semaphore(3)
@@ -1182,10 +1183,59 @@ def vip_status(vip: str = Query("")):
     raw = (vip or "").strip()
     if raw.startswith("v1."):
         email = verify_vip_session(raw)
-        return {"active": email is not None, "email": email, "method": "google"}
+        prof = _vip_profiles.get(email, {}) if email else {}
+        return {"active": email is not None, "email": email, "name": prof.get("name", ""), "bio": prof.get("bio", ""), "method": "google"}
     if is_vip_user(raw):
-        return {"active": True, "email": raw.lower(), "method": "code"}
+        clean = raw.lower()
+        prof = _vip_profiles.get(clean, {})
+        return {"active": True, "email": clean, "name": prof.get("name", ""), "bio": prof.get("bio", ""), "method": "code"}
     return {"active": False, "email": None}
+
+
+@app.post("/api/vip/gmail-login")
+async def vip_gmail_login(request: Request, payload: dict = Body(...)):
+    check_rate_limit(request, "viplogin", limit=15, window_sec=60)
+    email = str((payload or {}).get("email") or "").strip().lower()
+    name = str((payload or {}).get("name") or "").strip()[:60]
+    bio = str((payload or {}).get("bio") or "").strip()[:140]
+    if not email:
+        raise HTTPException(status_code=400, detail="Please enter your Gmail or VIP Access Code.")
+    if email not in _runtime_vips:
+        if len(_pending_vip_requests) > 200:
+            _pending_vip_requests.clear()
+        _pending_vip_requests[email] = time.time()
+        return {
+            "approved": False,
+            "email": email,
+            "message": f"{email} does not have VIP permission yet. Request sent to Admin for approval.",
+        }
+    _pending_vip_requests.pop(email, None)
+    if name or bio:
+        prev = _vip_profiles.get(email, {})
+        _vip_profiles[email] = {"name": name or prev.get("name", ""), "bio": bio or prev.get("bio", "")}
+    prof = _vip_profiles.get(email, {})
+    return {
+        "approved": True,
+        "email": email,
+        "name": prof.get("name", name),
+        "bio": prof.get("bio", bio),
+        "token": sign_vip_session(email),
+        "expires_days": 30,
+        "message": f"VIP access active for {email} (30-day session saved).",
+    }
+
+
+@app.post("/api/vip/profile")
+def vip_save_profile(request: Request, payload: dict = Body(...)):
+    check_rate_limit(request, "vipprof", limit=20, window_sec=60)
+    token = str((payload or {}).get("token") or "").strip()
+    email = verify_vip_session(token) if token.startswith("v1.") else (token.lower() if is_vip_user(token) else None)
+    if not email:
+        raise HTTPException(status_code=401, detail="Please log in with an approved VIP account first.")
+    name = str((payload or {}).get("name") or "").strip()[:60]
+    bio = str((payload or {}).get("bio") or "").strip()[:140]
+    _vip_profiles[email] = {"name": name, "bio": bio}
+    return {"ok": True, "email": email, "name": name, "bio": bio}
 
 
 @app.post("/api/vip/google-login")
@@ -1209,6 +1259,8 @@ async def vip_google_login(request: Request, payload: dict = Body(...)):
         raise HTTPException(status_code=401, detail="Google account email is not verified.")
 
     email = str(info.get("email") or "").strip().lower()
+    g_name = str(info.get("name") or "").strip()[:60]
+    g_pic = str(info.get("picture") or "").strip()
     if not email:
         raise HTTPException(status_code=401, detail="Could not read email from Google account.")
 
@@ -1219,14 +1271,22 @@ async def vip_google_login(request: Request, payload: dict = Body(...)):
         return {
             "approved": False,
             "email": email,
+            "name": g_name,
+            "picture": g_pic,
             "message": f"Signed in as {email}, but VIP permission has not been granted by the admin yet.",
         }
 
     _pending_vip_requests.pop(email, None)
+    if g_name and email not in _vip_profiles:
+        _vip_profiles[email] = {"name": g_name, "bio": ""}
+    prof = _vip_profiles.get(email, {})
     session_token = sign_vip_session(email)
     return {
         "approved": True,
         "email": email,
+        "name": prof.get("name", g_name),
+        "bio": prof.get("bio", ""),
+        "picture": g_pic,
         "token": session_token,
         "expires_days": 30,
         "message": f"VIP access active for {email} (30-day session saved).",
